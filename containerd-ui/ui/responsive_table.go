@@ -1,10 +1,39 @@
 package ui
 
 import (
+	"strconv"
+	"strings"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 )
+
+func sizeSortValue(value string) (float64, bool) {
+	parts := strings.Fields(strings.TrimSpace(value))
+	if len(parts) == 0 {
+		return 0, false
+	}
+	number, err := strconv.ParseFloat(parts[0], 64)
+	if err != nil {
+		return 0, false
+	}
+	if len(parts) == 1 {
+		return number, true
+	}
+
+	unit := strings.ToUpper(strings.TrimSuffix(parts[1], "B"))
+	unit = strings.TrimSuffix(unit, "I")
+	units := map[string]float64{
+		"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024,
+		"T": 1024 * 1024 * 1024 * 1024, "P": 1024 * 1024 * 1024 * 1024 * 1024,
+	}
+	multiplier, ok := units[unit]
+	if !ok {
+		return 0, false
+	}
+	return number * multiplier, true
+}
 
 func newResponsiveTable(table *widget.Table, preferredWidths []float32) *fyne.Container {
 	return container.New(&responsiveTableLayout{

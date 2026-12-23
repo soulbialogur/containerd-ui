@@ -66,20 +66,15 @@ The following tools must be available for deployment:
 - `nerdctl`
 - `containerd`
 - `buildctl`
-- `cloudflared` (if Cloudflare Tunnel is selected)
 
-Check them with:
-
-```bash
-cloudflared --version
-cloudflared tunnel list --help
-```
-
-To validate the credentials:
+Check the runtime tools with:
 
 ```bash
-cloudflared tunnel list --credentials-file /path/to/credentials.json
+nerdctl version
+buildctl --version
 ```
+
+For Cloudflare Tunnel, Containerd UI runs `cloudflared` from its container image. Verify that the connector container is running with the Deployment tab's proxy logs; the JWT's authenticity is tested by Cloudflare when the connector connects.
 
 ## 5. Check Build Tools
 

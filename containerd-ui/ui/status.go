@@ -22,11 +22,8 @@ import (
 
 var systemMetrics = struct {
 	sync.RWMutex
-	data      map[string]string
-	timestamp time.Time
-	ttl       time.Duration
+	data map[string]string
 }{
-	ttl:  CacheStatus,
 	data: make(map[string]string),
 }
 
@@ -52,59 +49,7 @@ func storeSystemMetrics(ctx context.Context, result map[string]string) bool {
 	for key, value := range result {
 		systemMetrics.data[key] = value
 	}
-	systemMetrics.timestamp = time.Now()
 	return true
-}
-
-func getSystemMetrics() map[string]string {
-	ctx := wsl.AppContext()
-	if ctx.Err() != nil {
-		return systemMetricsSnapshot()
-	}
-
-	systemMetrics.RLock()
-	if time.Since(systemMetrics.timestamp) < systemMetrics.ttl {
-		result := make(map[string]string, len(systemMetrics.data))
-		for k, v := range systemMetrics.data {
-			result[k] = v
-		}
-		systemMetrics.RUnlock()
-		return result
-	}
-	systemMetrics.RUnlock()
-	if ctx.Err() != nil {
-		return systemMetricsSnapshot()
-	}
-
-	script := "" +
-		"printf 'CONTAINERS_TOTAL;'; nerdctl ps -a --format '{{.ID}}' 2>/dev/null | wc -l; " +
-		"printf 'CONTAINERS_RUNNING;'; nerdctl ps --format '{{.ID}}' 2>/dev/null | wc -l; " +
-		"printf 'IMAGES;'; nerdctl images --format '{{.ID}}' 2>/dev/null | wc -l; " +
-		"printf 'VOLUMES;'; nerdctl volume ls --format '{{.Name}}' 2>/dev/null | grep -v '^$' | wc -l; " +
-		"printf 'NETWORKS;'; nerdctl network ls --format '{{.Name}}' 2>/dev/null | grep -v '^$' | wc -l"
-
-	if ctx.Err() != nil {
-		return systemMetricsSnapshot()
-	}
-	out, err := wsl.RunWSLAsRootWithTimeout(script, 15*time.Second)
-	if ctx.Err() != nil {
-		return systemMetricsSnapshot()
-	}
-	if err != nil {
-		result := emptySystemMetrics()
-		if !storeSystemMetrics(ctx, result) {
-			return systemMetricsSnapshot()
-		}
-		return result
-	}
-
-	result := parseSystemMetricsOutput(out)
-
-	if !storeSystemMetrics(ctx, result) {
-		return systemMetricsSnapshot()
-	}
-
-	return result
 }
 
 func emptySystemMetrics() map[string]string {
@@ -193,8 +138,28 @@ var statusCache = struct {
 	ttl: CacheStatus,
 }
 
+var statusRefreshCallback = struct {
+	sync.RWMutex
+	fn func()
+}{}
+
+func registerStatusRefreshCallback(fn func()) {
+	statusRefreshCallback.Lock()
+	statusRefreshCallback.fn = fn
+	statusRefreshCallback.Unlock()
+}
+
+func refreshStatusTab() {
+	statusRefreshCallback.RLock()
+	refresh := statusRefreshCallback.fn
+	statusRefreshCallback.RUnlock()
+	if refresh != nil {
+		refresh()
+	}
+}
+
 func runWSLWithTimeout(command string, timeout time.Duration) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(wsl.AppContext(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, wsl.WslExecutable(), "-d", wsl.GetWslDistro(), "--exec", wsl.GetShell(), "-c", command)
@@ -206,13 +171,13 @@ func runWSLWithTimeout(command string, timeout time.Duration) (string, error) {
 	return string(out), err
 }
 
-func getAllComponentsStatus() []ComponentStatus {
+func getAllComponentsStatus() ([]ComponentStatus, map[string]string) {
 	statusCache.RLock()
 	if time.Since(statusCache.timestamp) < statusCache.ttl {
 		result := make([]ComponentStatus, len(statusCache.data))
 		copy(result, statusCache.data)
 		statusCache.RUnlock()
-		return result
+		return result, systemMetricsSnapshot()
 	}
 	statusCache.RUnlock()
 
@@ -221,7 +186,9 @@ func getAllComponentsStatus() []ComponentStatus {
 	if err == nil {
 		metrics = parseSystemMetricsOutput(out)
 	}
-	storeSystemMetrics(wsl.AppContext(), metrics)
+	if !storeSystemMetrics(wsl.AppContext(), metrics) {
+		metrics = systemMetricsSnapshot()
+	}
 
 	versions := getComponentVersions(out)
 	distro := wsl.GetWslDistro()
@@ -273,7 +240,7 @@ func getAllComponentsStatus() []ComponentStatus {
 	statusCache.timestamp = time.Now()
 	statusCache.Unlock()
 
-	return result
+	return result, metrics
 }
 
 func compactComponentStatus(status ComponentStatus) string {
@@ -295,19 +262,23 @@ func fullComponentStatus(status ComponentStatus) string {
 }
 
 func statusSnapshotScript(service string) string {
+	namespaceBuildkitHostAddr := wsl.BuildkitNamespaceHostAddr()
+	namespaceBuildkitAddr := wsl.ShellQuote(namespaceBuildkitHostAddr)
+	namespaceBuildkitSocket := wsl.ShellQuote(strings.TrimPrefix(namespaceBuildkitHostAddr, "unix://"))
 	return strings.Join([]string{
 		`export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"`,
 		wsl.IsServiceActiveCommand(service) + ` && echo 'CONTAINERD:OK' || echo 'CONTAINERD:NO'`,
-		`if command -v buildctl >/dev/null 2>&1 && [ -S /run/buildkit/buildkitd.sock ] && buildctl --addr ` + wsl.BuildkitHostAddr() + ` debug workers </dev/null >/dev/null 2>&1; then echo 'BUILDKIT:OK'; else echo 'BUILDKIT:NO'; fi`,
+		`if command -v buildctl >/dev/null 2>&1 && { { [ -S /run/buildkit/buildkitd.sock ] && buildctl --addr ` + wsl.BuildkitHostAddr() + ` debug workers </dev/null >/dev/null 2>&1; } || { [ -S ` + namespaceBuildkitSocket + ` ] && buildctl --addr ` + namespaceBuildkitAddr + ` debug workers </dev/null >/dev/null 2>&1; }; }; then echo 'BUILDKIT:OK'; else echo 'BUILDKIT:NO'; fi`,
 		`command -v nerdctl >/dev/null 2>&1 && echo 'NERDCTL:OK' || echo 'NERDCTL:NO'`,
 		`echo 'WSL_CHECK_END'`,
 		`echo "CONTAINERD_VERSION=$(containerd --version 2>/dev/null || /usr/local/bin/containerd --version 2>/dev/null || /usr/bin/containerd --version 2>/dev/null || true)"`,
 		`echo "BUILDKIT_VERSION=$(buildctl --version 2>/dev/null || /usr/local/bin/buildctl --version 2>/dev/null || /usr/bin/buildctl --version 2>/dev/null || true)"`,
 		`echo "NERDCTL_VERSION=$(nerdctl --version 2>/dev/null || /usr/local/bin/nerdctl --version 2>/dev/null || /usr/bin/nerdctl --version 2>/dev/null || true)"`,
-		`printf 'CONTAINERS_TOTAL;'; nerdctl ps -a --format '{{.ID}}' 2>/dev/null | wc -l`,
+		`all_container_ids=$(nerdctl ps -a --format '{{.ID}}' 2>/dev/null)`,
+		`printf 'CONTAINERS_TOTAL;'; printf '%s\n' "$all_container_ids" | awk 'NF {count++} END {print count+0}'`,
 		`printf 'CONTAINERS_RUNNING;'; nerdctl ps --format '{{.ID}}' 2>/dev/null | wc -l`,
 		`printf 'IMAGES;'; nerdctl images --format '{{.ID}}' 2>/dev/null | wc -l`,
-		`printf 'VOLUMES;'; nerdctl volume ls --format '{{.Name}}' 2>/dev/null | grep -v '^$' | wc -l`,
+		`printf 'VOLUMES;'; { nerdctl volume ls --format '{{.Name}}' 2>/dev/null; if [ -n "$all_container_ids" ]; then printf '%s\n' "$all_container_ids" | xargs nerdctl inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null; fi; } | grep -v '^$' | sort -u | wc -l`,
 		`printf 'NETWORKS;'; nerdctl network ls --format '{{.Name}}' 2>/dev/null | grep -v '^$' | wc -l`,
 	}, "\n")
 }
@@ -365,7 +336,7 @@ func getWindowsWslVersion() string {
 		return windowsWslVersionCache.value
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(wsl.AppContext(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, wsl.WslExecutable(), "--version")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -375,7 +346,7 @@ func getWindowsWslVersion() string {
 		windowsWslVersionCache.expires = time.Now().Add(15 * time.Second)
 		return windowsWslVersionCache.value
 	}
-	windowsWslVersionCache.value = parseWindowsWslVersion(string(output))
+	windowsWslVersionCache.value = parseWindowsWslVersion(wsl.DecodeWSLOutput(output))
 	windowsWslVersionCache.expires = time.Now().Add(time.Hour)
 	return windowsWslVersionCache.value
 }
@@ -447,7 +418,7 @@ var installCancel context.CancelFunc
 // checkNetwork проверяет доступность интернета
 func checkNetwork() bool {
 	// Пробуем пингануть Google DNS — быстро и надёжно
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(wsl.AppContext(), 5*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, wsl.WslExecutable(), "-d", wsl.GetWslDistro(), "--exec", wsl.GetShell(), "-c",
@@ -504,7 +475,7 @@ func installAllComponents(win fyne.Window) {
 			}
 
 			// Создаём канал для отмены
-			cancelCtx, cancel := context.WithCancel(context.Background())
+			cancelCtx, cancel := context.WithCancel(wsl.AppContext())
 			installCancel = cancel
 			defer func() {
 				installCancel = nil
@@ -695,8 +666,7 @@ func BuildStatusTab(win fyne.Window) fyne.CanvasObject {
 		statusCache.Unlock()
 
 		// WSL-запросы выполняются вне UI goroutine.
-		statuses := getAllComponentsStatus()
-		metricsSnapshot := getSystemMetrics()
+		statuses, metricsSnapshot := getAllComponentsStatus()
 
 		// Все изменения Fyne-виджетов — только через fyne.Do.
 		safeUI(func() {
@@ -732,6 +702,7 @@ func BuildStatusTab(win fyne.Window) fyne.CanvasObject {
 	tab := newTabActive(false, time.Duration(wsl.GetAutoRefreshInterval())*time.Second, func() {
 		updateUI()
 	})
+	registerStatusRefreshCallback(func() { go updateUI() })
 	tab.SetAutoRefreshEnabled(false)
 
 	autoRefresh := widget.NewCheck(i18n.T("status.auto_refresh"), func(checked bool) {
@@ -812,40 +783,18 @@ func BuildStatusTab(win fyne.Window) fyne.CanvasObject {
 	})
 	btnStopBuildkitd.Importance = widget.MediumImportance
 
-	// --- Ссылки на скачивание компонентов и кнопка установки ---
-	installBtn := widget.NewButton(i18n.T("status.install_all_title"), func() {
-		installAllComponents(win)
-	})
-	installBtn.Importance = widget.HighImportance
-	installBtn.SetText(i18n.T("status.install_all_checking"))
-	installBtn.Disable()
-
+	// --- Загрузка готового WSL runtime ---
 	downloads := newResponsiveFlow(
-		widget.NewHyperlink(i18n.T("status.download_wsl"), mustParseURL("https://learn.microsoft.com/ru-ru/windows/wsl/install")),
-		widget.NewHyperlink(i18n.T("status.download_containerd"), mustParseURL("https://containerd.io/downloads/")),
-		widget.NewHyperlink(i18n.T("status.download_nerdctl"), mustParseURL("https://github.com/containerd/nerdctl/releases")),
-		widget.NewHyperlink(i18n.T("status.download_buildkit"), mustParseURL("https://github.com/moby/buildkit/releases")),
-		widget.NewHyperlink(i18n.T("status.download_cloudflared"), mustParseURL("https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")),
-		installBtn,
+		widget.NewHyperlink(i18n.T("status.download_wsl"), mustParseURL("https://learn.microsoft.com/windows/wsl/install")),
+		widget.NewHyperlink(i18n.T("status.download_runtime"), mustParseURL("https://github.com/soulbialogur/containerd-ui/releases/download/1.2.4/Alpine-ContainerdUI-Setup.exe")),
 	)
-	downloadsCard := widget.NewCard(i18n.T("status.downloads_title"), i18n.T("status.downloads_hint"), downloads)
+	downloadsHint := widget.NewLabel(i18n.T("status.downloads_hint"))
+	downloadsHint.Wrapping = fyne.TextWrapWord
+	downloadsCard := widget.NewCard(i18n.T("status.downloads_title"), "", container.NewVBox(downloadsHint, downloads))
 
 	registerTabNamed(i18n.T("tabs.status"), tab)
 
-	// Первичная проверка WSL запускается после построения UI.
-	go func() {
-		updateUI()
-		installed := areAllComponentsInstalled()
-		safeUI(func() {
-			if installed {
-				installBtn.SetText(i18n.T("status.install_all_done"))
-				installBtn.Disable()
-				return
-			}
-			installBtn.SetText(i18n.T("status.install_all_title"))
-			installBtn.Enable()
-		})
-	}()
+	go updateUI()
 
 	return withVerticalScroll(container.NewVBox(
 		newResponsiveFlow(btnRefresh, autoRefresh, lastCheckLabel),

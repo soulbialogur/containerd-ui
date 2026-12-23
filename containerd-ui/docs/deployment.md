@@ -10,8 +10,7 @@ Checks that the required components are available:
 
 - `nerdctl`;
 - `containerd`;
-- `buildctl`;
-- `cloudflared` — if Cloudflare Tunnel is selected.
+- `buildctl`.
 
 ### Check Ports 80/443
 
@@ -19,7 +18,7 @@ Checks whether ports `80` and `443` are available and whether WSL or Windows has
 
 ### Check DNS
 
-Checks that the domain resolves correctly and points to the target server. The result is cached for 30 seconds to avoid repeating the same request during deployment retries.
+Checks that the domain resolves. For Cloudflare Tunnel, the Public Hostname and its DNS record must already exist; the record should point to the Tunnel, not directly to the server. The result is cached for 30 seconds.
 
 ### General Behavior
 
@@ -48,7 +47,7 @@ The complete project requirements are in [project-requirements.md](project-requi
 - the network from `deploy_network` must be declared with `external: true` and the matching `name`;
 - the services from `deploy_service_backend` and `deploy_service_frontend` must be attached to this network;
 - service internal ports must be correct;
-- the domain DNS must point to the server;
+- the domain DNS must match the selected proxy mode;
 - the project must be run from the root containing the Compose file.
 
 ## 2. Choose a Proxy
@@ -71,9 +70,9 @@ Suitable when you do not want to expose ports 80/443 directly on the server.
 
 Requirements:
 
-- `cloudflared` is installed;
-- a valid Cloudflare JSON token is available;
-- the domain is already configured in Cloudflare.
+- a remotely-managed Cloudflare Tunnel and its JWT connector token;
+- a Public Hostname configured in the Cloudflare Dashboard;
+- the hostname resolves in DNS before running the deployment check.
 
 ## 3. Configure Routes
 
@@ -85,12 +84,10 @@ Specify:
 
 ### Routing Notes
 
-- Traefik removes the backend prefix automatically with the `stripPrefix` middleware;
-- Cloudflare does not remove the prefix automatically, so the backend must handle prefixed paths correctly.
+- Traefik matches the configured backend prefix and forwards the original path unchanged; this is required because this project's backend endpoints include `/api`;
+- Cloudflare Tunnel forwards the path unchanged; when routed to this project's configured frontend service, Nginx forwards API requests to the backend.
 
-With Cloudflare Tunnel, `stripPrefix` does not work in the same way as it does in Traefik. If the backend expects a URL without a prefix but receives `/api/...`, routing will be incorrect and some HTTP routes will stop working. The backend must therefore accept prefixed requests such as `/api` and remove the prefix before handling the final route. Otherwise the route may appear missing or return the wrong content even though the service is running.
-
-> Important: with Cloudflare Tunnel, do not rely on `stripPrefix` as an automatic path cleanup step. If the prefix must be removed, the backend must do it; otherwise dynamic routes, Swagger, static files, and API endpoints may behave incorrectly.
+For other projects, configure path rewriting at their origin if needed. Neither the direct Traefik backend route nor a remotely-managed Cloudflare Public Hostname strips the prefix automatically.
 
 ## 4. Pre-Deployment Diagnostics
 
@@ -104,8 +101,7 @@ Checks that all required components are available:
 
 - `nerdctl`;
 - `containerd`;
-- `buildctl`;
-- `cloudflared` — if Cloudflare Tunnel is selected.
+- `buildctl`.
 
 If a component is missing, the application shows a clear message and blocks deployment until the environment is fixed.
 
@@ -115,7 +111,7 @@ Checks whether ports `80` and `443` are in use. This is critical for Traefik, wh
 
 ### Check DNS Button
 
-Checks that the domain resolves correctly and points to the target server. The result is cached for 30 seconds to avoid repeated DNS requests during deployment retries, making quick redeployments and diagnostics more predictable.
+Checks that the domain resolves. For Cloudflare Tunnel, configure its Public Hostname and DNS record in Cloudflare first. The result is cached for 30 seconds to avoid repeated DNS requests during deployment retries.
 
 ### Pre-Deployment Check Flow
 
@@ -124,7 +120,6 @@ Before deployment, the application checks:
 - domain DNS; the result is cached for 30 seconds;
 - whether ports `80/443` are available for Traefik;
 - required tools: `nerdctl`, `containerd`, and `buildctl`;
-- `cloudflared` when Cloudflare is selected;
 - the `deploy_network` declaration in the Compose file;
 - that the services exist and use the configured internal ports.
 
@@ -132,30 +127,37 @@ Before deployment, the application checks:
 
 The network from `deploy_network` must exist and be declared as external in the Compose file. The full example and connection rules are in [project-requirements.md](project-requirements.md). If the network is missing, the application will try to create it, but the Compose file must still meet the requirements or deployment may fail.
 
+This repository's Compose project name is `ai-chatbot`, so its default deployment network is `ai-chatbot_default`. If the Containerd UI has a custom `deploy_network` value, set it to `ai-chatbot_default` or update the Compose network name to match.
+
+Before exposing the site, create or update the ignored root `.env`:
+
+- set `DOMAIN` to the same hostname entered in the Deployment tab;
+- set strong `SECRET_KEY` and `ADMIN_SECRET_KEY` values in the ignored `backend/config/.env` file;
+- set `POSTGRES_PASSWORD` and `DATABASE_URL` to `postgres:5432/chatbot_db` using the same database password;
+- URL-encode special characters in the database URL password;
+- if the Postgres data volume already exists, rotate the database user's password inside PostgreSQL as well: `POSTGRES_PASSWORD` only initializes a new volume.
+
+The Compose configuration runs the backend in production mode, requires database credentials instead of embedding them in the Compose file, and binds local development ports only to `127.0.0.1`. Do not use `0.0.0.0/0` for `ADMIN_ALLOWED_IPS`.
+
 ## 5. Cloudflare Tunnel
 
-To use Cloudflare, obtain a JSON token in the Cloudflare Dashboard:
+Containerd UI uses a remotely-managed Tunnel. In Cloudflare Dashboard:
 
-- Zero Trust → Networks → Tunnels
-- select or create a tunnel;
-- download the credentials file or obtain a JSON token;
-- save it in the application with **Save Token**.
+1. Go to **Zero Trust → Networks → Tunnels**, create or select a tunnel.
+2. Open **Configure → Install connector** and copy the JWT connector token.
+3. Add a Public Hostname with the same hostname entered in the Deployment tab and point it to the frontend service and port shown by the app's Cloudflare hint. The tunnel container and the application services share the external `deploy_network`.
+4. Save the JWT in the Deployment tab using **Save Token**. The application stores it in `.containerd-data/cloudflare/tunnel-token`, excluded from Git and mounted read-only into the connector container.
+5. Run the DNS check and deploy. The UI checks JWT structure locally; Cloudflare validates its authenticity when the connector connects.
 
-After saving, the application stores `.containerd-data/cloudflare/credentials.json` and runs:
+This project already routes API requests through Nginx in the frontend container, so point the Public Hostname at the configured frontend service rather than routing directly to the backend. Create the Public Hostname before deployment so DNS resolves during the pre-deployment check. The UI does not create or edit Cloudflare Dashboard routes.
 
-```bash
-cloudflared tunnel list --credentials-file /path/to/credentials.json
-```
-
-If the command fails, the token or credentials file is invalid and deployment should not be started. An invalid token blocks deployment so the proxy is not launched with bad credentials.
-
-The `cloudflared` installation check and basic client status are also described in [installation.md](installation.md). This section focuses on configuring and validating the Cloudflare connection before deployment.
+The connector runs in its own `cloudflared` container; a separate `cloudflared` executable in WSL is not required.
 
 ## 6. After Deployment
 
 Deployment proceeds in this order:
 
-1. the proxy (`Traefik` or `cloudflared`) starts;
+1. the proxy (`Traefik` or the Cloudflare Tunnel connector) starts;
 2. its startup and network initialization are verified;
 3. the project services start;
 4. the application checks their status with `nerdctl compose ps`;
@@ -165,8 +167,8 @@ Before building the project, the application can also manage `buildkitd` automat
 
 Additionally:
 
-- Traefik creates and stores certificates in `.containerd-data/traefik/acme.json`;
-- Cloudflare runs the tunnel in a separate container;
+- Traefik stores certificates in a containerd named volume with file permissions set to `0600`; this avoids Windows/OneDrive bind-mount permission issues;
+- Cloudflare runs the remote tunnel connector in a separate container;
 - the logs show the operation result;
 - on failure, the application can roll back and stop the active proxy.
 
@@ -191,16 +193,15 @@ The project root contains a `.containerd-data/` directory with subdirectories fo
 ```text
 .containerd-data/
 ├── traefik/
-│   ├── acme.json
-│   ├── dynamic.yml
-│   └── compose.yaml
+│   └── dynamic.yml
 ├── cloudflare/
-│   ├── credentials.json
-│   └── compose.yaml
+│   └── tunnel-token
+├── cloudflare-compose.yaml
+├── traefik-compose.yaml
 └── ...
 ```
 
-This keeps proxy configuration, Compose files, and proxy data separate from the main project and makes rollback straightforward.
+Traefik's ACME certificate state is stored in a named containerd volume (not in the Windows project directory) so its required `0600` permissions are preserved. This keeps proxy configuration and Compose files separate from the main project and makes rollback straightforward.
 
 ## 10. Practical Tips
 
@@ -208,7 +209,7 @@ This keeps proxy configuration, Compose files, and proxy data separate from the 
 - verify the backend/frontend names in Compose;
 - verify the services' internal ports;
 - always free ports 80 and 443 for Traefik;
-- use only a valid JSON token for Cloudflare;
+- use a remote Tunnel JWT token, not a locally-managed credentials JSON file;
 - always verify that the network specified by `deploy_network` exists before deployment.
 
 For troubleshooting details, see [Troubleshooting](troubleshooting.md).

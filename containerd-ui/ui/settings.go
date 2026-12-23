@@ -4,7 +4,6 @@ import (
 	"containerd-ui/i18n"
 	"containerd-ui/wsl"
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,21 +103,23 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 			locale = i18n.LocaleRU
 		}
 		i18n.SetLocale(locale)
-		// Сохраняем язык в config.json
-		cfg, err := wsl.LoadConfig()
-		if err != nil {
-			showAppError(win, err)
-			return
-		}
-		cfg.Language = string(locale)
-		if err := wsl.SaveConfig(cfg); err != nil {
-			showAppError(win, err)
-			return
-		}
-		// Большинство виджетов создаёт переведённый текст один раз.
-		dlg := dialog.NewCustom(i18n.T("settings.lang_restart"), i18n.T("dialogs.ok"),
-			widget.NewLabel(i18n.T("settings.lang_restart_msg")), win)
-		dlg.Show()
+		go func() {
+			cfg := wsl.GetConfig()
+			if cfg == nil {
+				cfg = wsl.DefaultConfig()
+			}
+			cfg.Language = string(locale)
+			if err := wsl.SaveConfig(cfg); err != nil {
+				safeUI(func() { showAppError(win, err) })
+				return
+			}
+			safeUI(func() {
+				// Большинство виджетов создаёт переведённый текст один раз.
+				dlg := dialog.NewCustom(i18n.T("settings.lang_restart"), i18n.T("dialogs.ok"),
+					widget.NewLabel(i18n.T("settings.lang_restart_msg")), win)
+				dlg.Show()
+			})
+		}()
 	}
 	langHint := widget.NewLabel(i18n.T("settings.lang_hint"))
 	langHint.TextStyle = fyne.TextStyle{Italic: true}
@@ -164,27 +165,34 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 				return
 			}
 
-			composeExists := false
-			for _, name := range []string{"compose.yaml", "docker-compose.yml"} {
-				if _, err := os.Stat(filepath.Join(path, name)); err == nil {
-					composeExists = true
-					break
+			btnAddProject.Disable()
+			go func() {
+				composeExists := false
+				for _, name := range []string{"compose.yaml", "docker-compose.yml"} {
+					if _, err := os.Stat(filepath.Join(path, name)); err == nil {
+						composeExists = true
+						break
+					}
 				}
-			}
 
-			if err := wsl.AddProject(path); err != nil {
-				showAppError(win, err)
-				return
-			}
+				err := wsl.AddProject(path)
+				safeUI(func() {
+					btnAddProject.Enable()
+					if err != nil {
+						showAppError(win, err)
+						return
+					}
 
-			entryPath.SetText(path)
-			updateProjectsList()
+					entryPath.SetText(path)
+					updateProjectsList()
 
-			msgKey := "settings.project_added_warn"
-			if composeExists {
-				msgKey = "settings.project_added_ok"
-			}
-			dialog.ShowCustom(i18n.T("settings.project_added"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T(msgKey, path)), win)
+					msgKey := "settings.project_added_warn"
+					if composeExists {
+						msgKey = "settings.project_added_ok"
+					}
+					dialog.ShowCustom(i18n.T("settings.project_added"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T(msgKey, path)), win)
+				})
+			}()
 		}, win)
 		folderDialog.SetTitleText(i18n.T("settings.select_project_folder"))
 		folderDialog.SetConfirmText(i18n.T("dialogs.select"))
@@ -207,14 +215,22 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 				if !confirmed {
 					return
 				}
-				if err := wsl.RemoveProject(selectedProjectPath); err != nil {
-					showAppError(win, err)
-					return
-				}
-				selectedProjectPath = ""
-				entryPath.SetText(wsl.GetActiveProjectPath())
-				updateProjectsList()
-				dialog.ShowCustom(i18n.T("settings.project_removed"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.project_removed_msg")), win)
+				projectPath := selectedProjectPath
+				btnRemoveProject.Disable()
+				go func() {
+					err := wsl.RemoveProject(projectPath)
+					safeUI(func() {
+						btnRemoveProject.Enable()
+						if err != nil {
+							showAppError(win, err)
+							return
+						}
+						selectedProjectPath = ""
+						entryPath.SetText(wsl.GetActiveProjectPath())
+						updateProjectsList()
+						dialog.ShowCustom(i18n.T("settings.project_removed"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.project_removed_msg")), win)
+					})
+				}()
 			},
 			win,
 		)
@@ -235,12 +251,21 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 			if !ok || renameEntry.Text == "" {
 				return
 			}
-			if err := wsl.RenameProject(selectedProjectPath, renameEntry.Text); err != nil {
-				showAppError(win, err)
-				return
-			}
-			updateProjectsList()
-			dialog.ShowCustom(i18n.T("settings.renamed"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.renamed_msg")), win)
+			projectPath := selectedProjectPath
+			newName := renameEntry.Text
+			btnRenameProject.Disable()
+			go func() {
+				err := wsl.RenameProject(projectPath, newName)
+				safeUI(func() {
+					btnRenameProject.Enable()
+					if err != nil {
+						showAppError(win, err)
+						return
+					}
+					updateProjectsList()
+					dialog.ShowCustom(i18n.T("settings.renamed"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.renamed_msg")), win)
+				})
+			}()
 		}, win)
 		dlg.Show()
 	}
@@ -271,6 +296,49 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 
 	checkEconomyMode := widget.NewCheck(i18n.T("settings.economy_mode"), nil)
 	checkEconomyMode.SetChecked(config.EconomyMode)
+
+	closeWSLModeLabels := map[string]string{
+		wsl.CloseWSLModeShutdown: i18n.T("settings.close_wsl_shutdown"),
+		wsl.CloseWSLModeKeep:     i18n.T("settings.close_wsl_keep"),
+		wsl.CloseWSLModeAsk:      i18n.T("settings.close_wsl_ask"),
+	}
+	closeWSLModeValues := make(map[string]string, len(closeWSLModeLabels))
+	for mode, label := range closeWSLModeLabels {
+		closeWSLModeValues[label] = mode
+	}
+	selectedCloseWSLMode := wsl.NormalizeCloseWSLMode(config.CloseWSLMode)
+	closeWSLMode := widget.NewRadioGroup([]string{
+		closeWSLModeLabels[wsl.CloseWSLModeShutdown],
+		closeWSLModeLabels[wsl.CloseWSLModeKeep],
+		closeWSLModeLabels[wsl.CloseWSLModeAsk],
+	}, nil)
+	closeWSLMode.Horizontal = false
+	closeWSLMode.SetSelected(closeWSLModeLabels[selectedCloseWSLMode])
+	closeWSLMode.OnChanged = func(label string) {
+		if mode, ok := closeWSLModeValues[label]; ok {
+			config := wsl.GetConfig()
+			if config == nil {
+				var err error
+				config, err = wsl.LoadConfig()
+				if err != nil {
+					showAppError(win, err)
+					return
+				}
+			}
+			previousMode := wsl.NormalizeCloseWSLMode(config.CloseWSLMode)
+			if mode == previousMode {
+				selectedCloseWSLMode = mode
+				return
+			}
+			config.CloseWSLMode = mode
+			if err := wsl.SaveConfig(config); err != nil {
+				closeWSLMode.SetSelected(closeWSLModeLabels[previousMode])
+				showAppError(win, err)
+				return
+			}
+			selectedCloseWSLMode = mode
+		}
+	}
 
 	entryCPU := makeSettingEntry(i18n.T("settings.cpu_placeholder"))
 	entryMemory := makeSettingEntry(i18n.T("settings.memory_placeholder"))
@@ -309,9 +377,6 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 
 	entryDeployNetwork := makeSettingEntry(i18n.T("settings.deploy_network_placeholder"))
 	entryDeployNetwork.SetText(config.DeployNetwork)
-	if config.DeployNetwork == "" {
-		entryDeployNetwork.SetText("soul-dialogue")
-	}
 
 	entryFrontendService := makeSettingEntry(i18n.T("settings.frontend_service_placeholder"))
 	entryFrontendService.SetText(config.DeployServiceFrontend)
@@ -369,50 +434,50 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 	btnReset := widget.NewButton(i18n.T("settings.reset"), nil)
 
 	updateUI := func() {
-		cfg, err := wsl.LoadConfig()
-		if err != nil || cfg == nil {
-			cfg = wsl.DefaultConfig()
-		}
-		entryPath.SetText(wsl.GetActiveProjectPath())
-		entryDistro.SetText(cfg.WslDistro)
-		entryShell.SetText(cfg.Shell)
-		entryInitSystem.SetText(cfg.InitSystem)
-		entryPkgManager.SetText(cfg.PkgManager)
-		entryPrivilegeCmd.SetText(cfg.PrivilegeCmd)
-		entryCdPort.SetText(strconv.Itoa(cfg.CdPort))
-		entryCdNamespace.SetText(cfg.CdNamespace)
-		entryLogTail.SetText(strconv.Itoa(cfg.LogTail))
-		entryCacheTTL.SetText(strconv.Itoa(cfg.WslCacheTTL))
-		entryMaxWSLCacheSize.SetText(strconv.FormatInt(cfg.MaxWSLCacheSize, 10))
-		entryWSLCacheCleanupAt.SetText(strconv.Itoa(cfg.WSLCacheCleanupAt))
-		entryRefreshInterval.SetText(strconv.Itoa(cfg.AutoRefreshInterval))
-		checkEconomyMode.SetChecked(cfg.EconomyMode)
-		entryCPU.SetText(cfg.DefaultCPU)
-		entryMemory.SetText(cfg.DefaultMemory)
-		entryMaxParallel.SetText(strconv.Itoa(cfg.MaxParallelism))
-		entryContainerConcurrency.SetText(strconv.Itoa(cfg.ContainerOperationConcurrency))
-		entryBuildkitTTL.SetText(strconv.Itoa(cfg.BuildkitCacheTTL))
-		entryBuildkitSize.SetText(cfg.BuildkitMaxSize)
-		checkSquash.SetChecked(cfg.SquashLayers)
-		compressionRadio.SetSelected(cfg.Compression)
-		compressionLevel.SetText(strconv.Itoa(cfg.CompressionLevel))
-		compressionLevelLabel.SetText(i18n.T("settings.compression_level", float64(cfg.CompressionLevel)))
-		if cfg.Compression == "gzip" || cfg.Compression == "zstd" {
-			compressionLevel.Enable()
-		} else {
-			compressionLevel.Disable()
-		}
-		proxyRadio.SetSelected(deploymentProxyUIValue(cfg.DeploymentProxy))
-		if cfg.DeployEmail != "" {
-			entryDeployEmail.SetText(cfg.DeployEmail)
-		} else {
-			entryDeployEmail.SetText("")
-		}
-		entryBackendService.SetText(cfg.DeployServiceBackend)
-		entryBackendPort.SetText(strconv.Itoa(cfg.DeployServiceBackendPort))
-		entryFrontendService.SetText(cfg.DeployServiceFrontend)
-		entryFrontendPort.SetText(strconv.Itoa(cfg.DeployServiceFrontendPort))
-		entryDeployNetwork.SetText(cfg.DeployNetwork)
+		go func() {
+			cfg, err := wsl.LoadConfig()
+			if err != nil || cfg == nil {
+				cfg = wsl.DefaultConfig()
+			}
+			safeUI(func() {
+				entryPath.SetText(wsl.GetActiveProjectPath())
+				entryDistro.SetText(cfg.WslDistro)
+				entryShell.SetText(cfg.Shell)
+				entryInitSystem.SetText(cfg.InitSystem)
+				entryPkgManager.SetText(cfg.PkgManager)
+				entryPrivilegeCmd.SetText(cfg.PrivilegeCmd)
+				entryCdPort.SetText(strconv.Itoa(cfg.CdPort))
+				entryCdNamespace.SetText(cfg.CdNamespace)
+				entryLogTail.SetText(strconv.Itoa(cfg.LogTail))
+				entryCacheTTL.SetText(strconv.Itoa(cfg.WslCacheTTL))
+				entryMaxWSLCacheSize.SetText(strconv.FormatInt(cfg.MaxWSLCacheSize, 10))
+				entryWSLCacheCleanupAt.SetText(strconv.Itoa(cfg.WSLCacheCleanupAt))
+				entryRefreshInterval.SetText(strconv.Itoa(cfg.AutoRefreshInterval))
+				checkEconomyMode.SetChecked(cfg.EconomyMode)
+				entryCPU.SetText(cfg.DefaultCPU)
+				entryMemory.SetText(cfg.DefaultMemory)
+				entryMaxParallel.SetText(strconv.Itoa(cfg.MaxParallelism))
+				entryContainerConcurrency.SetText(strconv.Itoa(cfg.ContainerOperationConcurrency))
+				entryBuildkitTTL.SetText(strconv.Itoa(cfg.BuildkitCacheTTL))
+				entryBuildkitSize.SetText(cfg.BuildkitMaxSize)
+				checkSquash.SetChecked(cfg.SquashLayers)
+				compressionRadio.SetSelected(cfg.Compression)
+				compressionLevel.SetText(strconv.Itoa(cfg.CompressionLevel))
+				compressionLevelLabel.SetText(i18n.T("settings.compression_level", float64(cfg.CompressionLevel)))
+				if cfg.Compression == "gzip" || cfg.Compression == "zstd" {
+					compressionLevel.Enable()
+				} else {
+					compressionLevel.Disable()
+				}
+				proxyRadio.SetSelected(deploymentProxyUIValue(cfg.DeploymentProxy))
+				entryDeployEmail.SetText(cfg.DeployEmail)
+				entryBackendService.SetText(cfg.DeployServiceBackend)
+				entryBackendPort.SetText(strconv.Itoa(cfg.DeployServiceBackendPort))
+				entryFrontendService.SetText(cfg.DeployServiceFrontend)
+				entryFrontendPort.SetText(strconv.Itoa(cfg.DeployServiceFrontendPort))
+				entryDeployNetwork.SetText(cfg.DeployNetwork)
+			})
+		}()
 	}
 
 	btnOpenExplorer.OnTapped = func() {
@@ -436,31 +501,37 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 
 		path = filepath.Clean(path)
 
-		dirInfo, err := os.Stat(path)
-		if err != nil || !dirInfo.IsDir() {
-			dialog.ShowCustom(i18n.T("settings.path_not_found"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.path_not_found_msg", path, localizedErrorMessage(err))), win)
-			return
-		}
-
-		composeExists := false
-		composeFiles := []string{"compose.yaml", "docker-compose.yml"}
-		for _, name := range composeFiles {
-			filePath := filepath.Join(path, name)
-			if _, err := os.Stat(filePath); err == nil {
-				composeExists = true
-				break
+		btnCheckPath.Disable()
+		go func() {
+			dirInfo, err := os.Stat(path)
+			if err != nil || !dirInfo.IsDir() {
+				safeUI(func() {
+					btnCheckPath.Enable()
+					dialog.ShowCustom(i18n.T("settings.path_not_found"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.path_not_found_msg", path, localizedErrorMessage(err))), win)
+				})
+				return
 			}
-		}
 
-		if composeExists {
-			dialog.ShowCustom(i18n.T("settings.path_checked_ok"), i18n.T("dialogs.ok"),
-				widget.NewLabel(i18n.T("settings.path_ok", path)),
-				win)
-		} else {
-			dialog.ShowCustom(i18n.T("settings.path_checked_warn"), i18n.T("dialogs.ok"),
-				widget.NewLabel(i18n.T("settings.path_warn", path)),
-				win)
-		}
+			composeExists := false
+			for _, name := range []string{"compose.yaml", "docker-compose.yml"} {
+				if _, err := os.Stat(filepath.Join(path, name)); err == nil {
+					composeExists = true
+					break
+				}
+			}
+			safeUI(func() {
+				btnCheckPath.Enable()
+				if composeExists {
+					dialog.ShowCustom(i18n.T("settings.path_checked_ok"), i18n.T("dialogs.ok"),
+						widget.NewLabel(i18n.T("settings.path_ok", path)),
+						win)
+				} else {
+					dialog.ShowCustom(i18n.T("settings.path_checked_warn"), i18n.T("dialogs.ok"),
+						widget.NewLabel(i18n.T("settings.path_warn", path)),
+						win)
+				}
+			})
+		}()
 	}
 
 	btnDetect.OnTapped = func() {
@@ -517,66 +588,23 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 			env := wsl.DetectEnvironment()
 			msg := i18n.T("settings.environment_detected_details",
 				env.Shell, env.PkgManager, env.InitSystem, env.PrivilegeCmd)
-			dialog.ShowCustom(i18n.T("settings.env_detected"), i18n.T("dialogs.ok"), widget.NewLabel(msg), win)
-			btnDetectEnv.Enable()
-			btnDetectEnv.SetText(i18n.T("settings.detect_env"))
-			btnDetectEnv.Refresh()
+			safeUI(func() {
+				dialog.ShowCustom(i18n.T("settings.env_detected"), i18n.T("dialogs.ok"), widget.NewLabel(msg), win)
+				btnDetectEnv.Enable()
+				btnDetectEnv.SetText(i18n.T("settings.detect_env"))
+				btnDetectEnv.Refresh()
+			})
 		}()
 	}
 
 	btnSave.OnTapped = func() {
-		cfg, err := wsl.LoadConfig()
-		if err != nil || cfg == nil {
-			if err == nil {
-				err = fmt.Errorf("%s", i18n.T("settings.config_load_failed"))
-			}
-			showErrorDialog(win, i18n.T("settings.config_load_failed"))
-			return
+		cfg := wsl.GetConfig()
+		if cfg == nil {
+			cfg = wsl.DefaultConfig()
 		}
 		previousDistro := strings.TrimSpace(cfg.WslDistro)
-		if previousDistro == "" {
-			previousDistro = wsl.DetectWslDistro()
-		}
-
-		if entryPath.Text != "" {
-			path := filepath.Clean(entryPath.Text)
-			if err := wsl.AddProject(path); err != nil {
-				if setErr := wsl.SetActiveProject(path); setErr != nil {
-					showAppError(win, setErr)
-					return
-				}
-			}
-			entryPath.SetText(path)
-		}
-		if distro := strings.TrimSpace(entryDistro.Text); distro != "" {
-			if !wsl.IsWslDistroAvailable(distro) {
-				detected := wsl.DetectWslDistro()
-				if detected == "" {
-					showErrorDialog(win, i18n.T("settings.wsl_distro_not_found", distro))
-					return
-				}
-				entryDistro.SetText(detected)
-				distro = detected
-			}
-			if !wsl.IsSupportedWslDistro(distro) {
-				showErrorDialog(win, i18n.T("settings.wsl_distro_unsupported", strings.Join(wsl.GetSupportedWslDistroNames(), ", ")))
-				return
-			}
-			cfg.WslDistro = distro
-		} else {
-			cfg.WslDistro = wsl.DetectWslDistro()
-		}
-		distroChanged := !strings.EqualFold(previousDistro, strings.TrimSpace(cfg.WslDistro))
-		if distroChanged {
-			cfg.Shell = ""
-			cfg.InitSystem = ""
-			cfg.PkgManager = ""
-			cfg.PrivilegeCmd = ""
-			entryShell.SetText("")
-			entryInitSystem.SetText("")
-			entryPkgManager.SetText("")
-			entryPrivilegeCmd.SetText("")
-		}
+		projectPath := strings.TrimSpace(entryPath.Text)
+		requestedDistro := strings.TrimSpace(entryDistro.Text)
 		if shell := entryShell.Text; shell != "" {
 			cfg.Shell = shell
 		}
@@ -623,6 +651,7 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 			}
 		}
 		cfg.EconomyMode = checkEconomyMode.Checked
+		cfg.CloseWSLMode = selectedCloseWSLMode
 
 		cfg.DefaultCPU = entryCPU.Text
 		cfg.DefaultMemory = entryMemory.Text
@@ -667,17 +696,87 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 			cfg.DeployServiceFrontendPort = port
 		}
 
-		if err := wsl.SaveConfig(cfg); err != nil {
-			showAppError(win, err)
-			return
-		}
+		btnSave.Disable()
+		btnSave.SetText(i18n.T("common.loading"))
+		go func() {
+			var operationErr error
+			var validationMessage string
+			if previousDistro == "" {
+				previousDistro = wsl.DetectWslDistro()
+			}
 
-		wsl.InitConfigCache(cfg)
-		if distroChanged {
-			wsl.InvalidateEnvironmentCache()
-		}
-		SetEconomyMode(cfg.EconomyMode)
-		dialog.ShowCustom(i18n.T("settings.saved"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.saved_hint")), win)
+			if projectPath != "" {
+				path := filepath.Clean(projectPath)
+				if operationErr = wsl.AddProject(path); operationErr != nil {
+					operationErr = wsl.SetActiveProject(path)
+				}
+				if operationErr == nil {
+					if latest := wsl.GetConfig(); latest != nil {
+						cfg.Projects = latest.Projects
+						cfg.ActiveProjectPath = latest.ActiveProjectPath
+						cfg.ProjectPath = latest.ProjectPath
+					}
+				}
+				projectPath = path
+			}
+
+			distro := requestedDistro
+			if operationErr == nil && distro != "" && !wsl.IsWslDistroAvailable(distro) {
+				distro = wsl.DetectWslDistro()
+				if distro == "" {
+					validationMessage = i18n.T("settings.wsl_distro_not_found", requestedDistro)
+				}
+			} else if operationErr == nil && distro == "" {
+				distro = wsl.DetectWslDistro()
+			}
+			if operationErr == nil && validationMessage == "" && distro != "" && !wsl.IsSupportedWslDistro(distro) {
+				validationMessage = i18n.T("settings.wsl_distro_unsupported", strings.Join(wsl.GetSupportedWslDistroNames(), ", "))
+			}
+
+			distroChanged := !strings.EqualFold(previousDistro, strings.TrimSpace(distro))
+			if operationErr == nil && validationMessage == "" {
+				cfg.WslDistro = distro
+				if distroChanged {
+					cfg.Shell = ""
+					cfg.InitSystem = ""
+					cfg.PkgManager = ""
+					cfg.PrivilegeCmd = ""
+				}
+				operationErr = wsl.SaveConfig(cfg)
+			}
+
+			if operationErr == nil && validationMessage == "" {
+				wsl.InitConfigCache(cfg)
+				if distroChanged {
+					wsl.InvalidateEnvironmentCache()
+				}
+				SetEconomyMode(cfg.EconomyMode)
+			}
+
+			safeUI(func() {
+				btnSave.Enable()
+				btnSave.SetText(i18n.T("settings.save"))
+				if operationErr != nil {
+					showAppError(win, operationErr)
+					return
+				}
+				if validationMessage != "" {
+					showErrorDialog(win, validationMessage)
+					return
+				}
+				if projectPath != "" {
+					entryPath.SetText(projectPath)
+				}
+				entryDistro.SetText(cfg.WslDistro)
+				if distroChanged {
+					entryShell.SetText("")
+					entryInitSystem.SetText("")
+					entryPkgManager.SetText("")
+					entryPrivilegeCmd.SetText("")
+				}
+				dialog.ShowCustom(i18n.T("settings.saved"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.saved_hint")), win)
+			})
+		}()
 	}
 
 	btnReset.OnTapped = func() {
@@ -690,16 +789,27 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 				if !confirmed {
 					return
 				}
-				cfg := wsl.DefaultConfig()
-				if err := wsl.SaveConfig(cfg); err != nil {
-					showAppError(win, err)
-					return
-				}
-				wsl.InitConfigCache(cfg)
-				wsl.InvalidateEnvironmentCache()
-				SetEconomyMode(cfg.EconomyMode)
-				updateUI()
-				dialog.ShowCustom(i18n.T("settings.reset_done"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.reset_hint")), win)
+				btnReset.Disable()
+				go func() {
+					cfg := wsl.DefaultConfig()
+					err := wsl.SaveConfig(cfg)
+					if err == nil {
+						wsl.InitConfigCache(cfg)
+						wsl.InvalidateEnvironmentCache()
+						SetEconomyMode(cfg.EconomyMode)
+					}
+					safeUI(func() {
+						btnReset.Enable()
+						if err != nil {
+							showAppError(win, err)
+							return
+						}
+						updateUI()
+						selectedCloseWSLMode = wsl.CloseWSLModeAsk
+						closeWSLMode.SetSelected(closeWSLModeLabels[selectedCloseWSLMode])
+						dialog.ShowCustom(i18n.T("settings.reset_done"), i18n.T("dialogs.ok"), widget.NewLabel(i18n.T("settings.reset_hint")), win)
+					})
+				}()
 			},
 			win,
 		)
@@ -835,6 +945,10 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 			container.NewHBox(btnSave, btnReset),
 			checkEconomyMode,
 			widget.NewSeparator(),
+			widget.NewLabelWithStyle(i18n.T("settings.close_wsl_mode"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			widget.NewLabel(i18n.T("settings.close_wsl_hint")),
+			closeWSLMode,
+			widget.NewSeparator(),
 			infoLabel,
 		),
 	)
@@ -860,6 +974,7 @@ func BuildSettingsTab(win fyne.Window) fyne.CanvasObject {
 
 	updateUI()
 
+	registerPassiveTabNamed(i18n.T("tabs.settings"), nil, nil)
 	return container.NewBorder(
 		nil, nil, nil, nil,
 		container.NewScroll(content),

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,11 +24,35 @@ import (
 )
 
 const (
-	initialRetryDelay    = 1 * time.Second
-	maxRetryDelay        = 30 * time.Second
-	retryDelayMultiplier = 2
-	maxRetries           = 5
+	initialRetryDelay = 1 * time.Second
+	maxRetryDelay     = 30 * time.Second
+	maxRetries        = 5
 )
+
+func containerdRetryDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	delay := initialRetryDelay
+	for retry := 0; retry < attempt; retry++ {
+		if delay >= maxRetryDelay/2 {
+			return maxRetryDelay
+		}
+		delay *= 2
+	}
+	return delay
+}
+
+func waitForContainerdRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 const (
 	TimeoutFast   = 2 * time.Second
@@ -93,6 +118,17 @@ func newBoundedTypedCache[T any](ttl time.Duration, maxEntries int) *boundedType
 	}
 }
 
+func boundedTypedCacheValueSize[T any](value T) int64 {
+	switch v := any(value).(type) {
+	case string:
+		return int64(len(v))
+	case [2]string:
+		return int64(len(v[0]) + len(v[1]))
+	default:
+		return 64
+	}
+}
+
 func (c *boundedTypedCache[T]) GetWithKey(key string) (T, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -114,42 +150,33 @@ func (c *boundedTypedCache[T]) SetWithKey(key string, value T) {
 		c.data = make(map[string]T, c.maxEntries)
 		c.valid = true
 		c.timestamp = time.Now()
+		c.totalSize = 0
 	}
-	valSize := int64(0)
-	switch v := any(value).(type) {
-	case string:
-		valSize = int64(len(v))
-	case [2]string:
-		valSize = int64(len(v[0]) + len(v[1]))
-	default:
-		valSize = 64
+	if previous, ok := c.data[key]; ok {
+		c.totalSize -= boundedTypedCacheValueSize(previous)
 	}
 	c.data[key] = value
-	c.totalSize += valSize
+	c.totalSize += boundedTypedCacheValueSize(value)
 	for (len(c.data) > c.maxEntries || c.totalSize > c.maxSize) && len(c.data) > 0 {
 		var oldestKey string
+		found := false
 		for k := range c.data {
 			oldestKey = k
+			found = true
 			break
 		}
-		if oldestKey != "" {
-			var delSize int64
-			switch v := any(c.data[oldestKey]).(type) {
-			case string:
-				delSize = int64(len(v))
-			case [2]string:
-				delSize = int64(len(v[0]) + len(v[1]))
-			default:
-				delSize = 64
-			}
-			c.totalSize -= delSize
-			delete(c.data, oldestKey)
+		if !found {
+			break
 		}
+		c.totalSize -= boundedTypedCacheValueSize(c.data[oldestKey])
+		delete(c.data, oldestKey)
 	}
 }
 
 func (c *boundedTypedCache[T]) Invalidate() {
 	c.mu.Lock()
+	c.data = make(map[string]T, c.maxEntries)
+	c.totalSize = 0
 	c.valid = false
 	c.mu.Unlock()
 }
@@ -321,6 +348,7 @@ var (
 	imagesCache          = newTypedCache[[]Image](5 * time.Second)
 	volumesCache         = newTypedCache[[]Volume](10 * time.Second)
 	statsCache           = newTypedCache[[]ContainerStat](5 * time.Second)
+	statsCacheMetrics    = GlobalCacheManager.GetMetrics("stats")
 	containerStatusCache = newContainerStatusCache(statusCacheTTL)
 
 	splitImageCache = newBoundedTypedCache[[2]string](30*time.Second, 500)
@@ -334,8 +362,6 @@ var (
 	cdIP        string
 	cdBaseCtx   context.Context
 	cdConn      *grpc.ClientConn
-	appCtx      context.Context
-	appCancel   context.CancelFunc
 
 	cdMu             sync.Mutex
 	cdIPValid        atomic.Bool
@@ -343,9 +369,10 @@ var (
 	shutdownOnce     sync.Once
 )
 
+var appCtx, appCancel = context.WithCancel(context.Background())
+
 func init() {
 	cdBaseCtx = namespaces.WithNamespace(context.Background(), GetCdNamespace())
-	appCtx, appCancel = context.WithCancel(context.Background())
 }
 
 func DetectWSLIP() string {
@@ -353,6 +380,8 @@ func DetectWSLIP() string {
 }
 
 func detectWSLIP(forceRefresh bool) string {
+	ctx, cancel := context.WithTimeout(AppContext(), TimeoutMedium)
+	defer cancel()
 	if !forceRefresh {
 		cdMu.Lock()
 		cachedIP := cdIP
@@ -362,10 +391,10 @@ func detectWSLIP(forceRefresh bool) string {
 			return cachedIP
 		}
 	}
-	cmd := exec.Command(wslExecutable(), "-d", GetWslDistro(), "hostname", "-I")
+	cmd := exec.CommandContext(ctx, wslExecutable(), "-d", GetWslDistro(), "hostname", "-I")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		cdMu.Lock()
 		cdIPValid.Store(false)
 		cdMu.Unlock()
@@ -434,6 +463,9 @@ func resetCDClientAfterHealthFailure(client *cdclient.Client) {
 }
 
 func getCDClient() (*cdclient.Client, error) {
+	if err := AppContext().Err(); err != nil {
+		return nil, err
+	}
 	cdMu.Lock()
 	cachedClient := cdClient
 	clientAvailable := cdAvailable.Load()
@@ -469,7 +501,7 @@ func getCDClient() (*cdclient.Client, error) {
 						resetCDClientAfterHealthFailure(activeClient)
 					}
 				} else if callErr != nil && activeClient != nil {
-					pingCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+					pingCtx, cancel := context.WithTimeout(AppContext(), time.Second)
 					_, pingErr := activeClient.Version(pingCtx)
 					cancel()
 					if shouldResetCDClientAfterPing(pingErr) {
@@ -481,12 +513,10 @@ func getCDClient() (*cdclient.Client, error) {
 		)
 		if err != nil {
 			cdErr = err
-			delay := initialRetryDelay * time.Duration(retryDelayMultiplier^attempt)
-			if delay > maxRetryDelay {
-				delay = maxRetryDelay
-			}
 			if attempt < maxRetries-1 {
-				time.Sleep(delay)
+				if err := waitForContainerdRetry(appCtx, containerdRetryDelay(attempt)); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -496,12 +526,10 @@ func getCDClient() (*cdclient.Client, error) {
 		if err != nil {
 			conn.Close()
 			cdErr = err
-			delay := initialRetryDelay * time.Duration(retryDelayMultiplier^attempt)
-			if delay > maxRetryDelay {
-				delay = maxRetryDelay
-			}
 			if attempt < maxRetries-1 {
-				time.Sleep(delay)
+				if err := waitForContainerdRetry(appCtx, containerdRetryDelay(attempt)); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -531,9 +559,7 @@ func getCDClient() (*cdclient.Client, error) {
 
 func Shutdown() {
 	shutdownOnce.Do(func() {
-		if appCancel != nil {
-			appCancel()
-		}
+		appCancel()
 		cdMu.Lock()
 		if cdConn != nil {
 			cdConn.Close()
@@ -544,13 +570,18 @@ func Shutdown() {
 		cdAvailable.Store(false)
 		cdMu.Unlock()
 		cdIPValid.Store(false)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, WslExecutable(), "--shutdown")
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		_ = cmd.Run()
 	})
+}
+
+func ShutdownWSL() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, WslExecutable(), "--shutdown")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("wsl --shutdown: %w", err)
+	}
+	return nil
 }
 
 func AppContext() context.Context {
@@ -561,7 +592,21 @@ func cdCtx(timeout time.Duration) (context.Context, context.CancelFunc) {
 	cdMu.Lock()
 	baseCtx := cdBaseCtx
 	cdMu.Unlock()
-	return context.WithTimeout(baseCtx, timeout)
+	return cdCtxWithParent(baseCtx, timeout)
+}
+
+func cdCtxWithParent(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	cdMu.Lock()
+	baseCtx := cdBaseCtx
+	cdMu.Unlock()
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
+	stopParentCancel := context.AfterFunc(parent, cancel)
+	stopAppCancel := context.AfterFunc(AppContext(), cancel)
+	return ctx, func() {
+		stopParentCancel()
+		stopAppCancel()
+		cancel()
+	}
 }
 
 func CDCheck() error {
@@ -594,11 +639,15 @@ type ContainerConfig struct {
 }
 
 func CDGetContainerConfig(id string) (*ContainerConfig, error) {
+	return CDGetContainerConfigContext(AppContext(), id)
+}
+
+func CDGetContainerConfigContext(parent context.Context, id string) (*ContainerConfig, error) {
 	client, err := getCDClient()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := cdCtx(TimeoutSlow)
+	ctx, cancel := cdCtxWithParent(parent, TimeoutSlow)
 	defer cancel()
 	container, err := client.LoadContainer(ctx, id)
 	if err != nil {
@@ -655,13 +704,13 @@ type ContainerStatJSON struct {
 
 func CDGetStats() ([]ContainerStat, error) {
 	if cached, ok := statsCache.Get(); ok {
-		GlobalCacheManager.RecordHit("stats")
+		statsCacheMetrics.Hits.Add(1)
 		return cached, nil
 	}
-	GlobalCacheManager.RecordMiss("stats")
-	out, err := runRootNerdctl(context.Background(), "stats --no-stream --format '{{json .}}'")
+	statsCacheMetrics.Misses.Add(1)
+	out, err := runRootNerdctl(AppContext(), "stats --no-stream --format '{{json .}}'")
 	if err != nil {
-		GlobalCacheManager.RecordError("stats")
+		statsCacheMetrics.Errors.Add(1)
 		return nil, err
 	}
 	result := parseContainerStatsOutput(out)
@@ -706,7 +755,7 @@ func parseContainerStatsOutput(out string) []ContainerStat {
 }
 
 func shortContainerName(name string) string {
-	name = strings.TrimPrefix(name, "soul-dialogue-")
+	name = strings.TrimPrefix(name, composeProjectName(GetProjectPath())+"-")
 	name = strings.TrimPrefix(name, "containerd-")
 	if name == "" {
 		return "container"
@@ -715,19 +764,29 @@ func shortContainerName(name string) string {
 }
 
 func CDGetContainerLogs(id string, tail int) (string, error) {
+	return CDGetContainerLogsContext(AppContext(), id, tail)
+}
+
+func CDGetContainerLogsContext(ctx context.Context, id string, tail int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	tailArg := "all"
 	if tail > 0 {
 		tailArg = strconv.Itoa(tail)
 	}
 	logsArgs := fmt.Sprintf("logs --tail %s", tailArg)
-	startedAt, inspectErr := runRootNerdctl(context.Background(), fmt.Sprintf("inspect --format '{{.State.StartedAt}}' %s", shellQuote(id)))
+	startedAt, inspectErr := runRootNerdctl(ctx, fmt.Sprintf("inspect --format '{{.State.StartedAt}}' %s", shellQuote(id)))
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if inspectErr == nil {
 		if normalizedStart := normalizeContainerStartTime(startedAt); normalizedStart != "" {
 			logsArgs += " --since " + shellQuote(normalizedStart)
 		}
 	}
 	logsArgs += " " + shellQuote(id)
-	out, err := runRootNerdctl(context.Background(), logsArgs)
+	out, err := runRootNerdctl(ctx, logsArgs)
 	if err != nil {
 		if detail := strings.TrimSpace(out); detail != "" {
 			return "", fmt.Errorf("не удалось получить логи контейнера %s: %s", id, detail)
@@ -741,18 +800,28 @@ func CDGetContainerLogs(id string, tail int) (string, error) {
 }
 
 func CDGetContainerLogsWithTimestamp(id string, tail int) (string, string, error) {
+	return CDGetContainerLogsWithTimestampContext(AppContext(), id, tail)
+}
+
+func CDGetContainerLogsWithTimestampContext(ctx context.Context, id string, tail int) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	tailArg := "all"
 	if tail > 0 {
 		tailArg = strconv.Itoa(tail)
 	}
 	logsArgs := fmt.Sprintf("logs --timestamps --tail %s", tailArg)
-	startedAt, inspectErr := runRootNerdctl(context.Background(), fmt.Sprintf("inspect --format '{{.State.StartedAt}}' %s", shellQuote(id)))
+	startedAt, inspectErr := runRootNerdctl(ctx, fmt.Sprintf("inspect --format '{{.State.StartedAt}}' %s", shellQuote(id)))
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	if inspectErr == nil {
 		if normalizedStart := normalizeContainerStartTime(startedAt); normalizedStart != "" {
 			logsArgs += " --since " + shellQuote(normalizedStart)
 		}
 	}
-	out, err := runRootNerdctl(context.Background(), logsArgs+" "+shellQuote(id))
+	out, err := runRootNerdctl(ctx, logsArgs+" "+shellQuote(id))
 	if err != nil {
 		if detail := strings.TrimSpace(out); detail != "" {
 			return "", "", fmt.Errorf("не удалось получить логи контейнера %s: %s", id, detail)
@@ -877,7 +946,7 @@ func normalizeContainerStartTime(raw string) string {
 }
 
 func CDGetContainerStartupLogs(id string, tail int) (string, error) {
-	inspect, err := runRootNerdctl(context.Background(), fmt.Sprintf(
+	inspect, err := runRootNerdctl(AppContext(), fmt.Sprintf(
 		"inspect --format '{{.Name}}\nstatus={{.State.Status}}\nexit_code={{.State.ExitCode}}\nerror={{.State.Error}}\nrestart_count={{.RestartCount}}\nlog_path={{.LogPath}}' %s",
 		shellQuote(id),
 	))
@@ -924,7 +993,7 @@ func CDGetContainerStartupLogs(id string, tail int) (string, error) {
 }
 
 func CDClearContainerLogs(id string) error {
-	inspect, err := runRootNerdctl(context.Background(), fmt.Sprintf("inspect --format '{{.LogPath}}' %s", shellQuote(id)))
+	inspect, err := runRootNerdctl(AppContext(), fmt.Sprintf("inspect --format '{{.LogPath}}' %s", shellQuote(id)))
 	if err != nil {
 		return err
 	}
@@ -942,107 +1011,6 @@ func cleanContainerLogPath(raw string) string {
 		return ""
 	}
 	return cleaned
-}
-
-func CDGetDBInfo(volumeName string) (string, []string, error) {
-	mountpoint := volumeDataPath(volumeName)
-	lookup, lookupErr := runRootNerdctl(context.Background(), "volume ls --format '{{json .}}'")
-	if lookupErr == nil {
-		for _, line := range strings.Split(lookup, "\n") {
-			var volume struct {
-				Name       string `json:"Name"`
-				Directory  string `json:"Directory"`
-				Mountpoint string `json:"Mountpoint"`
-			}
-			if json.Unmarshal([]byte(strings.TrimSpace(line)), &volume) == nil {
-				if volume.Mountpoint == "" {
-					volume.Mountpoint = volume.Directory
-				}
-			}
-			if volume.Name != "" &&
-				(strings.HasSuffix(volume.Name, volumeName) || volume.Name == volumeName) &&
-				volume.Mountpoint != "" {
-				mountpoint = volume.Mountpoint
-				break
-			}
-		}
-	}
-	if mountpoint == "" {
-		return "", nil, fmt.Errorf("путь к тому базы данных %s не найден", volumeName)
-	}
-	dbPath := mountpoint
-	pgdataPath := mountpoint + "/pgdata"
-	if out, err := runWSLAsRootWithTimeout("test -d "+shellQuote(pgdataPath), TimeoutFast); err == nil && strings.TrimSpace(out) == "" {
-		dbPath = pgdataPath
-	}
-	quotedDBPath := shellQuote(dbPath)
-	out, err := runWSLAsRootWithTimeout(fmt.Sprintf(
-		"if [ ! -d %s ]; then echo '===ERROR==='; echo \"Том не найден: %s\"; exit 1; fi; "+
-			"%s; echo '===FILES==='; "+
-			"find %s -mindepth 1 -maxdepth 3 -printf '%%y\\t%%s\\t%%P\\n' | sort -k3 | head -n 500",
-		quotedDBPath, dbPath, duSizeCommand(dbPath), quotedDBPath,
-	), TimeoutMedium)
-	if err != nil {
-		details := strings.TrimSpace(out)
-		if details != "" {
-			return "", nil, fmt.Errorf("не удалось прочитать том %s: %w: %s", volumeName, err, details)
-		}
-		return "", nil, fmt.Errorf("не удалось прочитать том %s: %w", volumeName, err)
-	}
-	parts := strings.SplitN(out, "===FILES===", 2)
-	size := "—"
-	if len(parts) > 0 {
-		fields := strings.Fields(strings.TrimSpace(parts[0]))
-		if len(fields) > 0 {
-			size = fields[0]
-		}
-	}
-	var files []string
-	if len(parts) > 1 {
-		for _, line := range strings.Split(parts[1], "\n") {
-			line = strings.TrimSpace(line)
-			fields := strings.SplitN(line, "\t", 3)
-			if len(fields) == 3 && fields[2] != "" {
-				kind := "FILE"
-				switch fields[0] {
-				case "d":
-					kind = "DIR"
-				case "l":
-					kind = "LINK"
-				}
-				files = append(files, fmt.Sprintf("%-4s %8s  %s", kind, humanBytes(fields[1]), fields[2]))
-			}
-		}
-	}
-	return size, files, nil
-}
-
-func humanBytes(value string) string {
-	bytes, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return value
-	}
-	units := []string{"B", "K", "M", "G", "T"}
-	unit := 0
-	amount := float64(bytes)
-	for amount >= 1024 && unit < len(units)-1 {
-		amount /= 1024
-		unit++
-	}
-	if unit == 0 {
-		return fmt.Sprintf("%d%s", bytes, units[unit])
-	}
-	return fmt.Sprintf("%.1f%s", amount, units[unit])
-}
-
-func volumeDataPath(volumeName string) string {
-	if volumeName == GetDBVolumeName() {
-		if projectPath := GetProjectPathWSL(); projectPath != "" {
-			return projectPath + "/.containerd-data/postgres"
-		}
-	}
-	ns := GetCdNamespace()
-	return "/var/lib/nerdctl/" + ns + "/volumes/" + volumeName + "/_data"
 }
 
 func CDListContainers(all bool) ([]Container, error) {
@@ -1064,7 +1032,7 @@ func CDListContainers(all bool) ([]Container, error) {
 }
 
 func listContainersFallback() ([]Container, error) {
-	out, err := runRootNerdctl(context.Background(), "ps -a --format '{{json .}}' 2>/dev/null")
+	out, err := runRootNerdctl(AppContext(), "ps -a --format '{{json .}}' 2>/dev/null")
 	if err != nil {
 		return nil, err
 	}
@@ -1205,7 +1173,7 @@ func CDListImages() ([]Image, error) {
 }
 
 func listImagesFallback() ([]Image, error) {
-	out, err := runRootNerdctl(context.Background(), "images --format '{{json .}}' 2>/dev/null")
+	out, err := runRootNerdctl(AppContext(), "images --format '{{json .}}' 2>/dev/null")
 	if err != nil || out == "" {
 		return []Image{}, nil
 	}
@@ -1325,7 +1293,6 @@ const maxImageSizeCacheBytes = 10 * 1024 * 1024
 var imageSizeCache = struct {
 	sync.RWMutex
 	m         map[string]int64
-	count     int
 	maxLen    int
 	totalSize int64
 	maxSize   int64
@@ -1338,26 +1305,35 @@ var imageSizeCache = struct {
 func ClearImageSizeCache() {
 	imageSizeCache.Lock()
 	imageSizeCache.m = make(map[string]int64)
-	imageSizeCache.count = 0
 	imageSizeCache.totalSize = 0
 	imageSizeCache.Unlock()
+	splitImageCache.Invalidate()
+	humanSizeCache.Invalidate()
 }
 
 func addImageSizeWithCleanup(digest string, size int64) {
 	imageSizeCache.Lock()
-	for (len(imageSizeCache.m) >= imageSizeCache.maxLen || imageSizeCache.totalSize > imageSizeCache.maxSize) && len(imageSizeCache.m) > 0 {
+	defer imageSizeCache.Unlock()
+	if previousSize, exists := imageSizeCache.m[digest]; exists {
+		imageSizeCache.totalSize -= previousSize
+		delete(imageSizeCache.m, digest)
+	}
+	if size < 0 || size > imageSizeCache.maxSize || imageSizeCache.maxLen <= 0 {
+		return
+	}
+	for (len(imageSizeCache.m) >= imageSizeCache.maxLen || imageSizeCache.totalSize+size > imageSizeCache.maxSize) && len(imageSizeCache.m) > 0 {
 		var oldestKey string
 		for k := range imageSizeCache.m {
 			oldestKey = k
 			break
 		}
 		if oldestKey != "" {
+			imageSizeCache.totalSize -= imageSizeCache.m[oldestKey]
 			delete(imageSizeCache.m, oldestKey)
 		}
 	}
 	imageSizeCache.m[digest] = size
-	imageSizeCache.count++
-	imageSizeCache.Unlock()
+	imageSizeCache.totalSize += size
 }
 
 func cachedSplitImageRef(ref string) (string, string) {
@@ -1383,48 +1359,168 @@ func CDListVolumes() ([]Volume, error) {
 	if cached, ok := volumesCache.Get(); ok {
 		return cached, nil
 	}
-	out, err := runRootNerdctl(context.Background(), "volume ls --format '{{json .}}' 2>/dev/null")
+	out, err := retryContainerdSocketStartup(AppContext(), func() (string, error) {
+		return runWSLAsRootWithCancelStream(AppContext(), volumeListCommand(), nil)
+	})
 	if err != nil {
 		return nil, err
 	}
 	result := parseVolumeLines(out)
+	result = append(result, parseBindMountLines(out)...)
 	volumesCache.Set(result)
 	return result, nil
 }
 
-func CDGetVolumeSizes(ctx context.Context, volumes []Volume) map[string]string {
+func volumeListCommand() string {
+	var command strings.Builder
+	command.WriteString("set -e\n")
+	command.WriteString(rootNerdctlCommand("volume ls --format '{{json .}}'"))
+	command.WriteString("\nids=$(")
+	command.WriteString(rootNerdctlCommand("ps -a --format '{{.ID}}'"))
+	command.WriteString(")\nfor id in $ids; do\n")
+	command.WriteString(rootNerdctlCommand(`inspect --format '{{.Name}}|{{json .Mounts}}' "$id"`))
+	command.WriteString("\ndone")
+	return command.String()
+}
+
+var volumeSizeCache = newBoundedTypedCache[string](2*time.Minute, 256)
+
+func CDGetVolumeSizes(ctx context.Context, volumes []Volume) (map[string]string, error) {
 	sizes := make(map[string]string, len(volumes))
-	if ctx.Err() != nil || len(volumes) == 0 {
-		return sizes
+	if ctx == nil {
+		return sizes, fmt.Errorf("контекст расчёта размеров томов не задан")
+	}
+	if err := ctx.Err(); err != nil {
+		return sizes, err
 	}
 
-	var script strings.Builder
+	uncached := make([]Volume, 0, len(volumes))
+	expected := make(map[string]Volume, len(volumes))
 	for _, volume := range volumes {
-		mountpoint := strings.TrimSpace(volume.Mountpoint)
-		if volume.Name == "" || mountpoint == "" {
+		if volume.IsBindMount || volume.Type == "bind" || volume.Driver == "bind" {
 			continue
 		}
-		fmt.Fprintf(&script, "printf '%%s\\t' %s; %s\n", shellQuote(volume.Name), duSizeCommand(mountpoint))
+		name := strings.TrimSpace(volume.Name)
+		mountpoint := strings.TrimSpace(volume.Mountpoint)
+		if name == "" || mountpoint == "" {
+			continue
+		}
+		volume.Name = name
+		volume.Mountpoint = mountpoint
+		cacheKey := volumeSizeCacheKey(volume)
+		if size, ok := volumeSizeCache.GetWithKey(cacheKey); ok {
+			sizes[name] = size
+			continue
+		}
+		uncached = append(uncached, volume)
+		expected[name] = volume
 	}
-	if script.Len() == 0 || ctx.Err() != nil {
-		return sizes
+	if len(uncached) == 0 {
+		return sizes, nil
 	}
 
-	output, err := runWSLAsRootWithCancelStream(ctx, script.String(), nil)
-	if err != nil || ctx.Err() != nil {
-		return sizes
+	sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	output, err := retryContainerdSocketStartup(sizeCtx, func() (string, error) {
+		return runWSLAsRootWithCancelStream(sizeCtx, volumeSizesScript(uncached), nil)
+	})
+	if err != nil {
+		return sizes, fmt.Errorf("не удалось вычислить размеры томов: %w", err)
 	}
+	if err := sizeCtx.Err(); err != nil {
+		return sizes, fmt.Errorf("не удалось вычислить размеры томов: %w", err)
+	}
+	for name, size := range parseVolumeSizesOutput(output, expected) {
+		volume := expected[name]
+		volumeSizeCache.SetWithKey(volumeSizeCacheKey(volume), size)
+		sizes[name] = size
+	}
+	return sizes, nil
+}
+
+func retryContainerdSocketStartup(ctx context.Context, operation func() (string, error)) (string, error) {
+	const maxRetries = 8
+	var output string
+	var err error
+	for attempt := 0; ; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return output, ctxErr
+		}
+		output, err = operation()
+		if err == nil || !isMissingContainerdSocketError(err) || attempt >= maxRetries {
+			return output, err
+		}
+
+		delay := 250 * time.Millisecond * time.Duration(1<<min(attempt, 3))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return output, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func isMissingContainerdSocketError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "/run/containerd/containerd.sock") &&
+		strings.Contains(message, "no such file or directory")
+}
+
+func volumeSizeCacheKey(volume Volume) string {
+	return strings.TrimSpace(volume.Name) + "\x00" + strings.TrimSpace(volume.Mountpoint)
+}
+
+func volumeSizesScript(volumes []Volume) string {
+	var script strings.Builder
+	for _, volume := range volumes {
+		if volume.IsBindMount || volume.Type == "bind" || volume.Driver == "bind" {
+			continue
+		}
+		name := strings.TrimSpace(volume.Name)
+		mountpoint := strings.TrimSpace(volume.Mountpoint)
+		if name == "" || mountpoint == "" {
+			continue
+		}
+		fmt.Fprintf(
+			&script,
+			"size=$(du -sh -- %s 2>/dev/null | awk '{print $1}'); printf '%%s\\t%%s\\n' %s \"$size\"\n",
+			shellQuote(mountpoint),
+			shellQuote(name),
+		)
+	}
+	return script.String()
+}
+
+func parseVolumeSizesOutput(output string, expected map[string]Volume) map[string]string {
+	sizes := make(map[string]string, len(expected))
 	for _, line := range strings.Split(output, "\n") {
 		parts := strings.SplitN(strings.TrimSpace(line), "\t", 2)
-		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-			sizes[parts[0]] = parts[1]
+		if len(parts) != 2 {
+			continue
+		}
+		if _, ok := expected[parts[0]]; !ok {
+			continue
+		}
+		if size, ok := parseVolumeSizeOutput(parts[1]); ok {
+			sizes[parts[0]] = size
 		}
 	}
 	return sizes
 }
 
-func duSizeCommand(path string) string {
-	return "du -sh -- " + shellQuote(path) + " 2>/dev/null | cut -f1"
+var volumeSizePattern = regexp.MustCompile(`(?i)^[0-9]+(?:\.[0-9]+)?(?:[kmgtpe]i?b?)?$`)
+
+func parseVolumeSizeOutput(output string) (string, bool) {
+	size := strings.TrimSpace(output)
+	if !volumeSizePattern.MatchString(size) {
+		return "", false
+	}
+	return size, true
 }
 
 // parseVolumeLines разбирает вывод "nerdctl volume ls --format '{{json .}}'",
@@ -1468,8 +1564,54 @@ func parseVolumeLine(line string) (Volume, error) {
 	return Volume{
 		Name:       volume.Name,
 		Driver:     volume.Driver,
+		Type:       volume.Driver,
 		Mountpoint: volume.Mountpoint,
 	}, nil
+}
+
+func parseBindMountLines(output string) []Volume {
+	type bindMount struct {
+		Type        string `json:"Type"`
+		Source      string `json:"Source"`
+		Destination string `json:"Destination"`
+	}
+
+	seenSources := make(map[string]struct{})
+	var result []Volume
+	for _, line := range strings.Split(output, "\n") {
+		containerName, mountsJSON, found := strings.Cut(strings.TrimSpace(line), "|")
+		if !found {
+			continue
+		}
+		containerName = strings.TrimPrefix(strings.TrimSpace(containerName), "/")
+		var mounts []bindMount
+		if err := json.Unmarshal([]byte(mountsJSON), &mounts); err != nil {
+			continue
+		}
+		for _, mount := range mounts {
+			if mount.Type != "bind" || strings.TrimSpace(mount.Source) == "" {
+				continue
+			}
+			source := strings.TrimSpace(mount.Source)
+			if _, seen := seenSources[source]; seen {
+				continue
+			}
+			seenSources[source] = struct{}{}
+
+			name := path.Base(source)
+			if containerName != "" && strings.TrimSpace(mount.Destination) != "" {
+				name = containerName + ":" + strings.TrimSpace(mount.Destination)
+			}
+			result = append(result, Volume{
+				Name:        name,
+				Driver:      "bind",
+				Type:        "bind",
+				IsBindMount: true,
+				Mountpoint:  source,
+			})
+		}
+	}
+	return result
 }
 
 func CDGetUsedVolumes(ctx context.Context) (map[string]bool, error) {
@@ -1532,9 +1674,16 @@ func getUsedVolumesFallback() (map[string]bool, error) {
 }
 
 func CDStopContainer(id string) error {
+	return CDStopContainerContext(AppContext(), id)
+}
+
+func CDStopContainerContext(parent context.Context, id string) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	client, err := getCDClient()
 	if err == nil {
-		ctx, cancel := cdCtx(TimeoutSlow)
+		ctx, cancel := cdCtxWithParent(parent, TimeoutSlow)
 		defer cancel()
 		container, err := client.LoadContainer(ctx, id)
 		if err == nil {
@@ -1547,7 +1696,11 @@ func CDStopContainer(id string) error {
 					case <-waitCh:
 					case <-time.After(TimeoutMedium):
 						_ = task.Kill(ctx, syscall.SIGKILL)
-						<-waitCh
+						select {
+						case <-waitCh:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
 					case <-ctx.Done():
 						return ctx.Err()
 					}
@@ -1558,15 +1711,25 @@ func CDStopContainer(id string) error {
 				}
 			}
 		}
+		if parent.Err() != nil {
+			return parent.Err()
+		}
 	}
-	_, err = runRootNerdctl(context.Background(), "stop "+shellQuote(id))
+	_, err = runRootNerdctl(parent, "stop "+shellQuote(id))
 	return err
 }
 
 func CDStartContainer(id string) error {
+	return CDStartContainerContext(AppContext(), id)
+}
+
+func CDStartContainerContext(parent context.Context, id string) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	client, err := getCDClient()
 	if err == nil {
-		ctx, cancel := cdCtx(TimeoutSlow)
+		ctx, cancel := cdCtxWithParent(parent, TimeoutSlow)
 		defer cancel()
 		container, err := client.LoadContainer(ctx, id)
 		if err == nil {
@@ -1598,33 +1761,45 @@ func CDStartContainer(id string) error {
 				}
 			}
 		}
+		if parent.Err() != nil {
+			return parent.Err()
+		}
 	}
-	_, err = runRootNerdctl(context.Background(), "start "+shellQuote(id))
+	_, err = runRootNerdctl(parent, "start "+shellQuote(id))
 	return err
 }
 
 func CDRestartContainer(id string) error {
-	if err := CDStopContainer(id); err != nil {
+	return CDRestartContainerContext(AppContext(), id)
+}
+
+func CDRestartContainerContext(ctx context.Context, id string) error {
+	if err := CDStopContainerContext(ctx, id); err != nil {
 		return fmt.Errorf("остановка через containerd: %w", err)
 	}
-	if err := CDStartContainer(id); err != nil {
+	if err := CDStartContainerContext(ctx, id); err != nil {
 		return fmt.Errorf("запуск через containerd: %w", err)
 	}
 	return nil
 }
 
 func CDRemoveContainer(id string) error {
-	_, err := runRootNerdctl(context.Background(), "rm -f "+shellQuote(id))
+	return CDRemoveContainerContext(AppContext(), id)
+}
+
+func CDRemoveContainerContext(ctx context.Context, id string) error {
+	script := removeContainerScript(id, GetCdNamespace())
+	_, err := runWSLAsRootWithCancelStream(ctx, script, nil)
 	return err
 }
 
 func CDRemoveImage(ref string) error {
-	_, err := runRootNerdctl(context.Background(), "rmi -f "+shellQuote(ref))
+	_, err := runRootNerdctl(AppContext(), "rmi -f "+shellQuote(ref))
 	return err
 }
 
 func lookupVolumeMountpoint(name string) string {
-	out, err := runRootNerdctl(context.Background(), "volume ls --format '{{json .}}'")
+	out, err := runRootNerdctl(AppContext(), "volume ls --format '{{json .}}'")
 	if err != nil {
 		return ""
 	}
@@ -1643,16 +1818,16 @@ func CDRemoveVolume(name string) error {
 	}
 
 	mountpoint := lookupVolumeMountpoint(name)
-	output, removalErr := runRootNerdctl(context.Background(), volumeRemoveCommand(name))
+	output, removalErr := runRootNerdctl(AppContext(), volumeRemoveCommand(name))
 	if removalErr != nil {
 		// Для мёртвых orphan-томов containerd может держать dead snapshot/лейбл,
 		// даже когда сам контейнер удалён. Сначала убираем stale snapshot, затем
 		// повторяем ручное удаление — это явно пользовательский сценарий.
 		if cleanupDeadVolumeSnapshot(name) {
-			output, removalErr = runRootNerdctl(context.Background(), volumeRemoveCommand(name))
+			output, removalErr = runRootNerdctl(AppContext(), volumeRemoveCommand(name))
 		}
 		if removalErr != nil {
-			retryOutput, retryErr := runRootNerdctl(context.Background(), "volume rm "+shellQuote(name))
+			retryOutput, retryErr := runRootNerdctl(AppContext(), "volume rm "+shellQuote(name))
 			if retryErr != nil {
 				detail := strings.TrimSpace(output)
 				if detail == "" {
@@ -1667,7 +1842,7 @@ func CDRemoveVolume(name string) error {
 	}
 
 	var cleanupErr error
-	for _, path := range volumeRemovalTargets(name, mountpoint) {
+	for _, path := range volumeRemovalTargets(mountpoint) {
 		if _, err := runWSLAsRootWithTimeout(
 			"if [ -e "+shellQuote(path)+" ]; then rm -rf "+shellQuote(path)+"; fi; true",
 			TimeoutMedium,

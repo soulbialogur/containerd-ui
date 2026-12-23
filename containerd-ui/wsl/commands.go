@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,7 +21,9 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/distribution/reference"
 	"golang.org/x/text/encoding/charmap"
+	"gopkg.in/yaml.v3"
 )
 
 type Container struct {
@@ -46,24 +50,39 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
-func cleanWSLUserOutput(output string) string {
-	lines := strings.Split(output, "\n")
-	filtered := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "wsl:") || strings.Contains(lower, "wsl.exe:") {
-			continue
-		}
-		filtered = append(filtered, line)
+func withAppContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	appCtx := AppContext()
+	if appCtx.Err() != nil {
+		cancel()
 	}
-	return strings.TrimSpace(strings.Join(filtered, "\n"))
+	stopAppCancel := context.AfterFunc(appCtx, cancel)
+	return ctx, func() {
+		stopAppCancel()
+		cancel()
+	}
 }
 
-func isInternalToolLog(line string) bool {
-	return strings.HasPrefix(line, "time=\"") &&
-		strings.Contains(line, " level=") &&
-		strings.Contains(line, " msg=")
+func cleanWSLUserOutput(output string) string {
+	return strings.TrimSpace(string(filterWSLNoise([]byte(output), false, true)))
+}
+
+func withCommandOutput(err error, output string) error {
+	if err == nil {
+		return nil
+	}
+
+	details := strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes([]byte(output))))
+	if details == "" {
+		return err
+	}
+
+	const maxErrorDetailsRunes = 4096
+	runes := []rune(details)
+	if len(runes) > maxErrorDetailsRunes {
+		details = "[...truncated...]\n" + string(runes[len(runes)-maxErrorDetailsRunes:])
+	}
+	return fmt.Errorf("%w: %s", err, details)
 }
 
 // CleanWSLUserOutput removes host-level WSL diagnostics from text shown in UI.
@@ -71,28 +90,30 @@ func CleanWSLUserOutput(output string) string { return cleanWSLUserOutput(output
 
 // CleanCleanupOutput removes WSL diagnostics and internal tool logs from cleanup results.
 func CleanCleanupOutput(output string) string {
-	lines := strings.Split(cleanWSLUserOutput(output), "\n")
-	filtered := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if !isInternalToolLog(strings.ToLower(strings.TrimSpace(line))) {
-			filtered = append(filtered, line)
-		}
-	}
-	return strings.TrimSpace(strings.Join(filtered, "\n"))
+	return strings.TrimSpace(string(filterWSLNoise([]byte(output), true, true)))
 }
 
 func filterWSLDiagnosticBytes(raw []byte) []byte {
-	lines := bytes.Split(raw, []byte{'\n'})
-	filtered := make([][]byte, 0, len(lines))
-	for _, line := range lines {
-		if !isWSLDiagnosticBytes(line) {
-			filtered = append(filtered, line)
-		}
-	}
-	return bytes.Join(filtered, []byte{'\n'})
+	return filterWSLNoise(raw, false, false)
 }
 
-func isWSLDiagnosticBytes(line []byte) bool {
+func filterWSLNoise(raw []byte, removeInternalLogs, matchWSLAnywhere bool) []byte {
+	decoded := decodeWSLOutput(raw)
+	lines := strings.Split(decoded, "\n")
+	filtered := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if isWSLDiagnosticLine([]byte(line), matchWSLAnywhere) {
+			continue
+		}
+		if removeInternalLogs && isInternalToolLogLine([]byte(line)) {
+			continue
+		}
+		filtered = append(filtered, line)
+	}
+	return []byte(strings.Join(filtered, "\n"))
+}
+
+func isWSLDiagnosticLine(line []byte, matchAnywhere bool) bool {
 	line = bytes.TrimSpace(bytes.Trim(line, "\x00"))
 	if len(line) >= 2 && line[0] == 0xFF && line[1] == 0xFE {
 		line = line[2:]
@@ -104,24 +125,23 @@ func isWSLDiagnosticBytes(line []byte) bool {
 		}
 	}
 	lower := strings.ToLower(string(compact))
+	if matchAnywhere {
+		return strings.Contains(lower, "wsl:") || strings.Contains(lower, "wsl.exe:")
+	}
 	return strings.HasPrefix(lower, "wsl:") || strings.HasPrefix(lower, "wsl.exe:")
 }
 
-func isInternalToolLogBytes(line []byte) bool {
+func isInternalToolLogLine(line []byte) bool {
 	compact := make([]byte, 0, len(line))
 	for _, value := range line {
-		if value == 0 || value == '\r' || value == '\t' || value == ' ' || value == '\xA0' {
-			continue
+		if value != 0 {
+			compact = append(compact, value)
 		}
-		if value >= 'A' && value <= 'Z' {
-			value += 'a' - 'A'
-		}
-		compact = append(compact, value)
 	}
-	text := string(compact)
-	return strings.Contains(text, "time=\"") &&
-		strings.Contains(text, "level=") &&
-		strings.Contains(text, "msg=")
+	text := strings.ToLower(strings.TrimSpace(string(compact)))
+	return strings.HasPrefix(text, "time=\"") &&
+		strings.Contains(text, " level=") &&
+		strings.Contains(text, " msg=")
 }
 
 // decodeWSLOutput приводит смешанный UTF-16/UTF-8 вывод WSL к обычной строке.
@@ -130,13 +150,29 @@ func decodeWSLOutput(raw []byte) string {
 		return ""
 	}
 	if looksLikeUTF16LE(raw) {
+		for i := 0; i+1 < len(raw); i++ {
+			if raw[i] != '\n' {
+				continue
+			}
+			if raw[i+1] == 0 {
+				tail := raw[i+2:]
+				if bytes.IndexByte(tail, 0) < 0 && utf8.Valid(tail) {
+					return decodeUTF16LEBestEffort(raw[:i+2]) + string(tail)
+				}
+			} else if i%2 == 0 {
+				tail := raw[i+1:]
+				if bytes.IndexByte(tail, 0) < 0 && utf8.Valid(tail) {
+					return decodeUTF16LEBestEffort(raw[:i]) + string(raw[i:])
+				}
+			}
+		}
 		return decodeUTF16LEBestEffort(raw)
 	}
 	if utf8.Valid(raw) {
-		return string(raw)
+		return strings.TrimPrefix(string(raw), "\ufeff")
 	}
 	if decoded, err := charmap.CodePage866.NewDecoder().Bytes(raw); err == nil {
-		return string(decoded)
+		return strings.TrimPrefix(string(decoded), "\ufeff")
 	}
 
 	split := len(raw)
@@ -152,8 +188,10 @@ func decodeWSLOutput(raw []byte) string {
 		b.WriteString(decodeUTF16LEBestEffort(raw[:split]))
 	}
 	b.Write(raw[split:])
-	return b.String()
+	return strings.TrimPrefix(b.String(), "\ufeff")
 }
+
+func DecodeWSLOutput(raw []byte) string { return decodeWSLOutput(raw) }
 
 func looksLikeUTF16LE(raw []byte) bool {
 	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
@@ -187,7 +225,7 @@ func decodeUTF16LEBestEffort(b []byte) string {
 	for i := 0; i+1 < len(b); i += 2 {
 		u16 = append(u16, uint16(b[i])|uint16(b[i+1])<<8)
 	}
-	return string(utf16.Decode(u16))
+	return strings.TrimPrefix(string(utf16.Decode(u16)), "\ufeff")
 }
 
 type Image struct {
@@ -199,10 +237,12 @@ type Image struct {
 }
 
 type Volume struct {
-	Name       string `json:"Name"`
-	Driver     string `json:"Driver"`
-	Mountpoint string `json:"Mountpoint"`
-	Size       string `json:"-"`
+	Name        string `json:"Name"`
+	Driver      string `json:"Driver"`
+	Type        string `json:"-"`
+	IsBindMount bool   `json:"-"`
+	Mountpoint  string `json:"Mountpoint"`
+	Size        string `json:"-"`
 }
 
 type ContainerStat struct {
@@ -218,83 +258,6 @@ type BuildPhase struct {
 	Icon     string
 	Title    string
 	Progress float32
-}
-
-type buildPhaseDefinition struct {
-	keywords        []string
-	icon            string
-	titleKey        string
-	special         bool
-	progressRange   [2]float32
-	weight          int
-	typicalDuration time.Duration
-}
-
-func (d buildPhaseDefinition) title() string {
-	return i18n.T(d.titleKey)
-}
-
-var buildPhaseMap = []buildPhaseDefinition{
-	{
-		[]string{"Preparing", "preparing"},
-		"🔍", "build_phase.preparing", false,
-		[2]float32{0.00, 0.05}, 1, 5 * time.Second,
-	},
-	{
-		[]string{"Resolving", "resolving", "resolving dependencies"},
-		"📦", "build_phase.resolving_deps", false,
-		[2]float32{0.03, 0.08}, 2, 10 * time.Second,
-	},
-	{
-		[]string{"Using cache", "Cached", "cache hit"},
-		"⚡", "build_phase.using_cache", false,
-		[2]float32{0.05, 0.12}, 3, 3 * time.Second,
-	},
-	{
-		[]string{"Pulling", "pulling", "downloading", "download"},
-		"🌐", "build_phase.pulling", false,
-		[2]float32{0.10, 0.25}, 4, 30 * time.Second,
-	},
-	{
-		[]string{"Verifying", "verifying", "verif"},
-		"✅", "build_phase.verifying", false,
-		[2]float32{0.20, 0.30}, 3, 10 * time.Second,
-	},
-	{
-		[]string{"Expanding", "expanding", "unpacking"},
-		"📂", "build_phase.unpacking", false,
-		[2]float32{0.25, 0.35}, 3, 15 * time.Second,
-	},
-	{
-		[]string{"Building", "building", "compile", "compiling", "gcc", "g++", "rustc", "npm run", "pip install"},
-		"🔨", "build_phase.compiling", false,
-		[2]float32{0.30, 0.65}, 5, 60 * time.Second,
-	},
-	{
-		[]string{"Linking", "linking"},
-		"🔗", "build_phase.linking", false,
-		[2]float32{0.60, 0.70}, 4, 15 * time.Second,
-	},
-	{
-		[]string{"Finalizing", "finalizing", "optimizing", "compressing"},
-		"✨", "build_phase.optimizing", false,
-		[2]float32{0.70, 0.85}, 4, 20 * time.Second,
-	},
-	{
-		[]string{"Saving", "saving", "pushing", "uploading"},
-		"💾", "build_phase.saving", false,
-		[2]float32{0.80, 0.95}, 4, 15 * time.Second,
-	},
-	{
-		[]string{"Successfully", "success", "complete", "done", "Build complete"},
-		"🎉", "build_phase.success", true,
-		[2]float32{1.0, 1.0}, 10, 0,
-	},
-	{
-		[]string{"Error", "error", "failed", "fail", "panic"},
-		"❌", "build_phase.error", true,
-		[2]float32{0.0, 0.0}, 10, 0,
-	},
 }
 
 func detectBuildkitStepProgress(line string) float32 {
@@ -383,12 +346,8 @@ func detectProgressFromBar(line string) float32 {
 }
 
 type buildProgressTracker struct {
-	mu             sync.Mutex
-	startTime      time.Time
-	lastUpdateTime time.Time
-	currentPhase   string
-	phaseStartTime time.Time
-	lastProgress   float32
+	mu           sync.Mutex
+	lastProgress float32
 }
 
 var globalBuildTracker = &buildProgressTracker{}
@@ -396,63 +355,57 @@ var globalBuildTracker = &buildProgressTracker{}
 func ResetBuildProgress() {
 	globalBuildTracker.mu.Lock()
 	defer globalBuildTracker.mu.Unlock()
-	globalBuildTracker.startTime = time.Now()
-	globalBuildTracker.lastUpdateTime = time.Now()
-	globalBuildTracker.currentPhase = ""
-	globalBuildTracker.phaseStartTime = time.Now()
 	globalBuildTracker.lastProgress = 0
 }
 
-func (t *buildProgressTracker) getPhaseProgress(phase buildPhaseDefinition, elapsed time.Duration) float32 {
-	if phase.typicalDuration == 0 {
-		return phase.progressRange[1]
-	}
-	phaseProgress := float32(elapsed.Seconds() / phase.typicalDuration.Seconds())
-	if phaseProgress > 1.0 {
-		phaseProgress = 1.0
-	}
-	rangeSize := phase.progressRange[1] - phase.progressRange[0]
-	return phase.progressRange[0] + phaseProgress*rangeSize
-}
-
 func DetermineBuildPhaseWithTime(output string) BuildPhase {
+	globalBuildTracker.mu.Lock()
 	if pct := detectMostRecentProgress(output); pct > 0 {
-		// Шаги BuildKit [N/M] дают реальный процент; не даём ему
-		// откатываться назад при переходе между изображениями.
-		globalBuildTracker.mu.Lock()
 		if pct < globalBuildTracker.lastProgress {
 			pct = globalBuildTracker.lastProgress
 		}
 		globalBuildTracker.lastProgress = pct
-		globalBuildTracker.mu.Unlock()
-		return BuildPhase{"⏳", i18n.T("build_phase.building"), pct}
 	}
-	phaseDef, _ := determinePhaseByKeywords(output)
-	if phaseDef != nil {
-		globalBuildTracker.mu.Lock()
-		defer globalBuildTracker.mu.Unlock()
-		now := time.Now()
-		phaseName := phaseDef.titleKey
-		if globalBuildTracker.currentPhase != phaseName {
-			globalBuildTracker.currentPhase = phaseName
-			globalBuildTracker.phaseStartTime = now
+	progress := globalBuildTracker.lastProgress
+	globalBuildTracker.mu.Unlock()
+
+	icon, title := detectBuildPhaseLabel(output)
+	return BuildPhase{Icon: icon, Title: i18n.T(title), Progress: progress}
+}
+
+func detectBuildPhaseLabel(output string) (string, string) {
+	type phaseLabel struct {
+		keywords []string
+		icon     string
+		titleKey string
+	}
+	phases := []phaseLabel{
+		{[]string{"resolving", "resolve", "load metadata", "load build definition"}, "📦", "build_phase.resolving_deps"},
+		{[]string{"using cache", "cached"}, "⚡", "build_phase.using_cache"},
+		{[]string{"pulling", "downloading", "download"}, "🌐", "build_phase.pulling"},
+		{[]string{"verifying", "verify"}, "✅", "build_phase.verifying"},
+		{[]string{"expanding", "unpacking", "extracting"}, "📂", "build_phase.unpacking"},
+		{[]string{"compiling", "compile", "building"}, "🔨", "build_phase.compiling"},
+		{[]string{"linking", "link"}, "🔗", "build_phase.linking"},
+		{[]string{"finalizing", "optimizing", "compressing"}, "✨", "build_phase.optimizing"},
+		{[]string{"saving", "exporting", "pushing", "uploading"}, "💾", "build_phase.saving"},
+		{[]string{"preparing", "initializing", "starting"}, "🔍", "build_phase.preparing"},
+	}
+	lines := strings.Split(strings.ToLower(output), "\n")
+	for lineIndex := len(lines) - 1; lineIndex >= 0; lineIndex-- {
+		line := strings.TrimSpace(lines[lineIndex])
+		if line == "" {
+			continue
 		}
-		elapsed := now.Sub(globalBuildTracker.phaseStartTime)
-		progress := globalBuildTracker.getPhaseProgress(*phaseDef, elapsed)
-		if globalBuildTracker.lastProgress > 0 {
-			minAllowed := globalBuildTracker.lastProgress - 0.10
-			if progress < minAllowed {
-				progress = minAllowed
+		for _, phase := range phases {
+			for _, keyword := range phase.keywords {
+				if strings.Contains(line, keyword) {
+					return phase.icon, phase.titleKey
+				}
 			}
 		}
-		globalBuildTracker.lastProgress = progress
-		return BuildPhase{
-			Icon:     phaseDef.icon,
-			Title:    phaseDef.title(),
-			Progress: progress,
-		}
 	}
-	return estimateProgressByOutputLength(output)
+	return "⏳", "build_phase.building"
 }
 
 func detectMostRecentProgress(output string) float32 {
@@ -470,48 +423,6 @@ func detectMostRecentProgress(output string) float32 {
 	return -1
 }
 
-func determinePhaseByKeywords(output string) (*buildPhaseDefinition, float32) {
-	lower := strings.ToLower(output)
-	var bestPhase *buildPhaseDefinition
-	bestScore := 0
-	for i := range buildPhaseMap {
-		def := &buildPhaseMap[i]
-		if def.special {
-			continue
-		}
-		score := 0
-		for _, kw := range def.keywords {
-			if strings.Contains(lower, strings.ToLower(kw)) {
-				score += def.weight
-			}
-		}
-		if score > bestScore {
-			bestScore = score
-			bestPhase = def
-		}
-	}
-	if bestPhase == nil {
-		return nil, 0
-	}
-	return bestPhase, float32(bestScore)
-}
-
-func estimateProgressByOutputLength(output string) BuildPhase {
-	outputLen := len(output)
-	switch {
-	case outputLen > 10000:
-		return BuildPhase{"🔨", i18n.T("build_phase.building"), 0.85}
-	case outputLen > 5000:
-		return BuildPhase{"🔨", i18n.T("build_phase.compiling"), 0.65}
-	case outputLen > 2000:
-		return BuildPhase{"🔨", i18n.T("build_phase.compiling"), 0.40}
-	case outputLen > 500:
-		return BuildPhase{"📦", i18n.T("build_phase.preparing"), 0.20}
-	default:
-		return BuildPhase{"⏳", i18n.T("build_phase.preparing"), 0.05}
-	}
-}
-
 // tailLines возвращает последние n строк вывода (для анализа текущей фазы).
 func tailLines(output string, n int) string {
 	lines := strings.Split(output, "\n")
@@ -521,45 +432,7 @@ func tailLines(output string, n int) string {
 	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
-// lastNonEmptyLine возвращает последнюю непустую строку в нижнем регистре.
-func lastNonEmptyLine(output string) string {
-	lines := strings.Split(output, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if l := strings.TrimSpace(lines[i]); l != "" {
-			return strings.ToLower(l)
-		}
-	}
-	return ""
-}
-
-var buildFailureMarkers = []string{
-	"build failed",
-	"failed to solve",
-	"failed to build",
-	"exit code:",
-	"process \"/bin/sh\" did not complete successfully",
-	"dockerfile parse error",
-	"panic:",
-}
-
-var buildSuccessMarkers = []string{
-	"build complete",
-	"successfully built",
-	"successfully exported",
-}
-
 func DetectBuildPhase(output string) BuildPhase {
-	last := lastNonEmptyLine(output)
-	for _, m := range buildFailureMarkers {
-		if strings.Contains(last, m) {
-			return BuildPhase{"❌", i18n.T("build_phase.error"), 0.0}
-		}
-	}
-	for _, m := range buildSuccessMarkers {
-		if strings.Contains(last, m) {
-			return BuildPhase{"🎉", i18n.T("build_phase.success"), 1.0}
-		}
-	}
 	return DetermineBuildPhaseWithTime(tailLines(output, 15))
 }
 
@@ -567,46 +440,16 @@ func FormatBuildStatus(phase BuildPhase) string {
 	return fmt.Sprintf("%s %s", phase.Icon, phase.Title)
 }
 
-const buildkitdStartTimeout = 15 * time.Second
-
 const defaultBuildkitAddr = "unix:///run/buildkit/buildkitd.sock"
 
 const rootContainerdAddr = "unix:///run/containerd/containerd.sock"
-
-var buildkitHostCache = struct {
-	sync.Mutex
-	addr    string
-	expires time.Time
-}{}
 
 func BuildkitHostAddr() string {
 	return defaultBuildkitAddr
 }
 
-// InvalidateBuildkitHostCache сбрасывает кэш адреса сокета (после запуска или
-// остановки демона, чтобы следующий детект увидел актуальное состояние).
-func InvalidateBuildkitHostCache() {
-	buildkitHostCache.Lock()
-	buildkitHostCache.addr = ""
-	buildkitHostCache.expires = time.Time{}
-	buildkitHostCache.Unlock()
-}
-
-func waitForBuildkitReady(check func() bool, logPath, label string) error {
-	deadline := time.Now().Add(buildkitdStartTimeout)
-	for time.Now().Before(deadline) {
-		time.Sleep(500 * time.Millisecond)
-		if check() {
-			InvalidateBuildkitHostCache()
-			return nil
-		}
-	}
-
-	logTail, _ := runWSLWithTimeout("tail -n 15 "+shellQuote(logPath)+" 2>/dev/null", 5*time.Second)
-	if logTail != "" {
-		return fmt.Errorf("%s не ответил в течение %s\nЛог демона (%s):\n%s", label, buildkitdStartTimeout, logPath, logTail)
-	}
-	return fmt.Errorf("%s не ответил в течение %s", label, buildkitdStartTimeout)
+func BuildkitNamespaceHostAddr() string {
+	return "unix:///run/buildkit-" + GetCdNamespace() + "/buildkitd.sock"
 }
 
 func runWSLWithTimeout(command string, timeout time.Duration) (string, error) {
@@ -614,7 +457,7 @@ func runWSLWithTimeout(command string, timeout time.Duration) (string, error) {
 	if distro == "" {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(AppContext(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, WslExecutable(), "-d", distro, "--exec", GetShell(), "-c", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -622,10 +465,11 @@ func runWSLWithTimeout(command string, timeout time.Duration) (string, error) {
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
+	output := strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(out.Bytes())))
 	if ctx.Err() == context.DeadlineExceeded {
-		return strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(out.Bytes()))), fmt.Errorf("таймаут WSL-команды (%s)", timeout)
+		return output, withCommandOutput(fmt.Errorf("таймаут WSL-команды (%s)", timeout), output)
 	}
-	return strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(out.Bytes()))), err
+	return output, withCommandOutput(err, output)
 }
 
 // runWSLAsRootWithTimeout выполняет команду от root через `wsl -u root`.
@@ -638,14 +482,18 @@ export XDG_CACHE_HOME=/root/.cache;
 export XDG_CONFIG_HOME=/root/.config`
 }
 
+func rootWSLCommand(command string) string {
+	return rootWSLSetupEnv() + "\n" + command
+}
+
 func runWSLAsRootWithTimeout(command string, timeout time.Duration) (string, error) {
 	distro := strings.TrimSpace(GetWslDistro())
 	if distro == "" {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(AppContext(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, WslExecutable(), "-d", distro, "-u", "root", "--exec", GetShell(), "-c", rootWSLSetupEnv()+"; "+command)
+	cmd := exec.CommandContext(ctx, WslExecutable(), "-d", distro, "-u", "root", "--exec", GetShell(), "-c", rootWSLCommand(command))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -720,13 +568,13 @@ setsid nohup buildkitd \
 BK_PID=$!
  
 # Ждём появления сокета (до 10с) без command substitution и арифметики.
-for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+for _attempt in $(seq 1 120); do
 	[ -S /run/buildkit/buildkitd.sock ] && break
 	sleep 0.5
 done
  
 if [ ! -S /run/buildkit/buildkitd.sock ]; then
-	echo "DIAG: buildkitd socket not created within 10s" >&2
+	echo "DIAG: buildkitd socket not created within 60s" >&2
 	if ! kill -0 "$BK_PID" 2>/dev/null; then
 		echo "DIAG: buildkitd process exited during startup" >&2
 	fi
@@ -738,12 +586,12 @@ fi
 # Проверяем не просто наличие сокета, а готовность самого BuildKit —
 # если daemon запустился, но ещё не ответил на debug workers, он не готов
 # к приёму задач. Это критично для WSL2 и для корректного fallback.
-for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+for _i in $(seq 1 120); do
 	buildctl --addr unix:///run/buildkit/buildkitd.sock debug workers >/dev/null 2>&1 && break
 	sleep 0.5
 done
 if ! buildctl --addr unix:///run/buildkit/buildkitd.sock debug workers >/dev/null 2>&1; then
-	echo "DIAG: buildkitd socket did not become ready within 20s" >&2
+	echo "DIAG: buildkitd socket did not become ready within 60s" >&2
 	echo "DIAG: tail of /tmp/buildkitd.log:" >&2
 	tail -n 20 /tmp/buildkitd.log >&2 2>&1 || true
 	exit 1
@@ -764,7 +612,7 @@ echo 'launch_ok'
 `
 
 func StartBuildkitdAsRoot() error {
-	out, err := runWSLAsRootWithTimeout(buildkitdRootLaunchScript, 25*time.Second)
+	out, err := runWSLAsRootWithTimeout(buildkitdRootLaunchScript, 130*time.Second)
 	if err != nil {
 		return fmt.Errorf("`wsl -u root` завершился ошибкой: %w\n%s",
 			err, strings.TrimSpace(out))
@@ -776,7 +624,6 @@ func StartBuildkitdAsRoot() error {
 	// Root-скрипт уже дождался сокета и успешно выполнил
 	// `buildctl debug workers`. Повторный вызов CheckBuildkitd здесь запускает
 	// отдельную WSL-команду и может ложно сообщить о таймауте после успешного старта.
-	InvalidateBuildkitHostCache()
 	return nil
 }
 
@@ -804,7 +651,6 @@ echo ok
 
 func StopBuildkitd() {
 	_, _ = runWSLAsRootWithTimeout(buildkitStopScript(), 10*time.Second)
-	InvalidateBuildkitHostCache()
 }
 
 const maxWSLCacheSize = 10 * 1024 * 1024
@@ -831,29 +677,39 @@ func runWSLDirect(shell, command string) (string, error) {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(AppContext(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, WslExecutable(), "-d", distro, "--exec", shell, "-c", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	var out bytes.Buffer
+	var stderr bytes.Buffer
 	cmd.Stdout = &out
+	cmd.Stderr = &stderr
 	err := cmd.Run()
+	output := strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(out.Bytes())))
+	errOutput := strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(stderr.Bytes())))
 	if ctx.Err() == context.DeadlineExceeded {
-		return strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(out.Bytes()))), fmt.Errorf("таймаут выполнения WSL-команды (10s)")
+		err = fmt.Errorf("таймаут выполнения WSL-команды (10s)")
 	}
-	return strings.TrimSpace(decodeWSLOutput(filterWSLDiagnosticBytes(out.Bytes()))), err
+	return output, withCommandOutput(err, output+"\n"+errOutput)
 }
 
 func RunWSL(command string) (string, error) {
-	return runWSL(command, false)
+	return RunWSLContext(AppContext(), command)
+}
+
+func RunWSLContext(parent context.Context, command string) (string, error) {
+	return runWSLContext(parent, command, false)
 }
 
 func RunWSLCacheable(command string) (string, error) {
 	// Use only for read-only probes whose results are safe to reuse briefly.
-	return runWSL(command, true)
+	return runWSLContext(AppContext(), command, true)
 }
 
-func runWSL(command string, cacheable bool) (string, error) {
+func runWSLContext(parent context.Context, command string, cacheable bool) (string, error) {
+	parent, cancelParent := withAppContext(parent)
+	defer cancelParent()
 	distro := strings.TrimSpace(GetWslDistro())
 	if distro == "" {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
@@ -866,7 +722,7 @@ func runWSL(command string, cacheable bool) (string, error) {
 	}
 
 	// Таймаут защищает UI от вечной блокировки при зависшей WSL-VM.
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, WslExecutable(), "-d", distro, "--exec", GetShell(), "-c", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -884,7 +740,7 @@ func runWSL(command string, cacheable bool) (string, error) {
 		storeWSLResult(distro, command, result)
 	}
 
-	return result, err
+	return result, withCommandOutput(err, result+"\n"+stderr.String())
 }
 
 func getCachedWSLResult(distro, command string) (string, bool) {
@@ -956,11 +812,15 @@ func evictOldestWSLCacheEntryLocked() bool {
 }
 
 func RunWSLWithCancel(ctx context.Context, command string) (string, error) {
+	ctx, cancel := withAppContext(ctx)
+	defer cancel()
 	return runWSLWithCancel(ctx, command, false)
 }
 
 func RunWSLWithCancelCacheable(ctx context.Context, command string) (string, error) {
 	// Use only for read-only probes whose results are safe to reuse briefly.
+	ctx, cancel := withAppContext(ctx)
+	defer cancel()
 	return runWSLWithCancel(ctx, command, true)
 }
 
@@ -982,6 +842,8 @@ func runWSLWithCancel(ctx context.Context, command string, cacheable bool) (stri
 }
 
 func executeWSLCommand(ctx context.Context, command string, skipCache bool) (string, error) {
+	ctx, cancel := withAppContext(ctx)
+	defer cancel()
 	distro := strings.TrimSpace(GetWslDistro())
 	if distro == "" {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
@@ -1009,12 +871,14 @@ func executeWSLCommand(ctx context.Context, command string, skipCache bool) (str
 		} else if errOutput != "" {
 			fullOutput = errOutput
 		}
-		return fullOutput, err
+		return fullOutput, withCommandOutput(err, errOutput)
 	}
-	return result, err
+	return result, withCommandOutput(err, result)
 }
 
 func RunWSLWithCancelStream(ctx context.Context, command string, onLine func(string)) (string, error) {
+	ctx, cancel := withAppContext(ctx)
+	defer cancel()
 	distro := strings.TrimSpace(GetWslDistro())
 	if distro == "" {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
@@ -1082,18 +946,20 @@ func RunWSLWithCancelStream(ctx context.Context, command string, onLine func(str
 			result = stderrText
 		}
 	}
-	return result, runErr
+	return result, withCommandOutput(runErr, stderrText)
 }
 
 func runWSLAsRootWithCancelStream(ctx context.Context, script string, onLine func(string)) (string, error) {
+	ctx, cancel := withAppContext(ctx)
+	defer cancel()
 	distro := strings.TrimSpace(GetWslDistro())
 	if distro == "" {
 		return "", fmt.Errorf("WSL-дистрибутив не выбран или не найден")
 	}
 
-	cmd := exec.CommandContext(ctx, WslExecutable(), "-d", distro, "-u", "root", "--exec", GetShell(), "-s", "--")
+	args := rootWSLScriptArgs(distro, GetShell(), script)
+	cmd := exec.CommandContext(ctx, WslExecutable(), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Stdin = strings.NewReader(rootWSLSetupEnv() + "\n" + script + "\n")
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -1140,7 +1006,11 @@ func runWSLAsRootWithCancelStream(ctx context.Context, script string, onLine fun
 	mu.Lock()
 	result := strings.TrimSpace(out.String())
 	mu.Unlock()
-	return result, runErr
+	return result, withCommandOutput(runErr, result)
+}
+
+func rootWSLScriptArgs(distro, shell, script string) []string {
+	return []string{"-d", distro, "-u", "root", "--exec", shell, "-c", rootWSLCommand(script)}
 }
 
 func isBuildCommand(command string) bool {
@@ -1170,11 +1040,11 @@ func CheckService() map[string]interface{} {
 		return status
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(AppContext(), 15*time.Second)
 	defer cancel()
 	_, err := RunWSLWithCancel(ctx, "echo ok")
 	if err != nil || ctx.Err() != nil {
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx2, cancel2 := context.WithTimeout(AppContext(), 15*time.Second)
 		defer cancel2()
 		_, err = RunWSLWithCancel(ctx2, "echo ok")
 		if err != nil || ctx2.Err() != nil {
@@ -1269,13 +1139,30 @@ func volumeRemoveCommand(name string) string {
 // the volume. Project stack volumes (database data in particular) survive a
 // full "unused volumes" sweep.
 func IsProtectedVolumeName(name string) bool {
+	return isProtectedVolumeName(name, composeProjectName(GetProjectPath()), GetDBVolumeName())
+}
+
+func isProtectedVolumeName(name, projectName, dbVolume string) bool {
 	name = strings.TrimSpace(name)
-	base := strings.TrimPrefix(name, "containerd_")
-	return strings.HasPrefix(base, "soul-dialogue-") ||
-		base == GetDBVolumeName() ||
-		strings.HasPrefix(name, "soul-dialogue-") ||
-		name == GetDBVolumeName() ||
-		strings.HasPrefix(name, "containerd_soul-dialogue-")
+	dbVolume = strings.TrimSpace(dbVolume)
+	if dbVolume != "" && name == dbVolume {
+		return true
+	}
+	projectName = strings.TrimSpace(projectName)
+	if projectName == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		projectName + "-",
+		projectName + "_",
+		"containerd_" + projectName + "-",
+		"containerd_" + projectName + "_",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // listUnusedVolumes returns volumes that no container references. nerdctl's
@@ -1305,9 +1192,9 @@ func listUnusedVolumes(ctx context.Context) ([]Volume, error) {
 	return unused, nil
 }
 
-func volumeRemovalTargets(name, mountpoint string) []string {
+func volumeRemovalTargets(mountpoint string) []string {
 	seen := make(map[string]struct{})
-	paths := make([]string, 0, 8)
+	paths := make([]string, 0, 2)
 	add := func(value string) {
 		value = strings.TrimSpace(value)
 		if value == "" {
@@ -1322,14 +1209,7 @@ func volumeRemovalTargets(name, mountpoint string) []string {
 	add(mountpoint)
 	if mountpoint != "" {
 		add(strings.TrimSuffix(mountpoint, "/_data"))
-		if strings.HasSuffix(mountpoint, "/_data") {
-			add(strings.TrimSuffix(mountpoint, "/_data"))
-		}
 	}
-	add("/var/lib/nerdctl/" + GetCdNamespace() + "/volumes/" + name)
-	add("/var/lib/nerdctl/" + GetCdNamespace() + "/volumes/" + name + "/_data")
-	add("/var/lib/containerd/volumes/" + name)
-	add("/var/lib/containerd/volumes/" + name + "/_data")
 	return paths
 }
 
@@ -1400,11 +1280,66 @@ func containsString(values []string, needle string) bool {
 }
 
 func runRootNerdctl(ctx context.Context, args string) (string, error) {
+	ctx, cancel := withAppContext(ctx)
+	defer cancel()
 	return runWSLAsRootWithCancelStream(ctx, rootNerdctlCommand(args), nil)
 }
 
+func removeContainerScript(id, namespace string) string {
+	return fmt.Sprintf(`set -u
+namespace=%s
+target=%s
+nerdctl() { command nerdctl --address %s --namespace "$namespace" "$@"; }
+full_id=$(nerdctl inspect --format '{{.Id}}' "$target" 2>/dev/null || true)
+if [ -z "$full_id" ]; then
+	case "$target" in
+		*[!0123456789abcdefABCDEF]*|'') ;;
+		*) [ "${#target}" -eq 64 ] && full_id=$target ;;
+	esac
+fi
+# Remove anonymous volumes with the container; named volumes remain untouched.
+rm_output=$(nerdctl rm -f -v "$target" 2>&1)
+rm_status=$?
+if [ -z "$full_id" ]; then
+	printf '%%s\n' "$rm_output"
+	exit "$rm_status"
+fi
+if ! remaining_ids=$(nerdctl ps -a --no-trunc --format '{{.ID}}' 2>&1); then
+	printf '%%s\n' "$remaining_ids" >&2
+	exit 1
+fi
+if printf '%%s\n' "$remaining_ids" | grep -Fxq "$full_id"; then
+	printf 'Контейнер %%s всё ещё существует; запись имени не удалена.\n' "$full_id" >&2
+	printf '%%s\n' "$rm_output" >&2
+	exit 1
+fi
+cleaned=0
+for entry in /var/lib/nerdctl/*/names/"$namespace"/*; do
+	[ -f "$entry" ] || continue
+	entry_id=$(tr -d '\r\n' < "$entry") || exit 1
+	if [ "$entry_id" = "$full_id" ]; then
+		rm -- "$entry" || exit 1
+		cleaned=1
+	fi
+done
+if [ "$rm_status" -ne 0 ] && [ "$cleaned" -eq 0 ]; then
+	printf '%%s\n' "$rm_output" >&2
+	exit "$rm_status"
+fi
+if [ "$cleaned" -eq 1 ]; then
+	printf 'Удалена устаревшая запись имени nerdctl для контейнера %%s.\n' "$full_id"
+fi`,
+		shellQuote(namespace),
+		shellQuote(id),
+		shellQuote(rootContainerdAddr))
+}
+
 func StartContainer(id string) error {
-	err := CDStartContainer(id)
+	return StartContainerContext(AppContext(), id)
+}
+
+func StartContainerContext(ctx context.Context, id string) error {
+	err := CDStartContainerContext(ctx, id)
 	if err == nil {
 		CDInvalidateContainersCache()
 	}
@@ -1412,7 +1347,19 @@ func StartContainer(id string) error {
 }
 
 func StopContainer(id string) error {
-	err := CDStopContainer(id)
+	return StopContainerContext(AppContext(), id)
+}
+
+func StopContainerContext(ctx context.Context, id string) error {
+	err := CDStopContainerContext(ctx, id)
+	if err == nil {
+		CDInvalidateContainersCache()
+	}
+	return err
+}
+
+func RemoveContainerContext(ctx context.Context, id string) error {
+	err := CDRemoveContainerContext(ctx, id)
 	if err == nil {
 		CDInvalidateContainersCache()
 	}
@@ -1420,9 +1367,9 @@ func StopContainer(id string) error {
 }
 
 func ForceStopContainer(id string) error {
-	_, err := runRootNerdctl(context.Background(), "stop -t 2 "+shellQuote(id))
+	_, err := runRootNerdctl(AppContext(), "stop -t 2 "+shellQuote(id))
 	if err != nil {
-		_, err = runRootNerdctl(context.Background(), "kill "+shellQuote(id))
+		_, err = runRootNerdctl(AppContext(), "kill "+shellQuote(id))
 	}
 	if err == nil {
 		CDInvalidateContainersCache()
@@ -1439,48 +1386,10 @@ func RestartContainer(id string) error {
 }
 
 func RemoveContainer(id string) error {
-	err := CDRemoveContainer(id)
-	if err == nil {
-		CDInvalidateContainersCache()
-	}
-	return err
-}
-
-func CleanupAfterBuild() error {
-	// Общий бюджет на container/image/volume prune и логи: на больших системах
-	// volume prune может не уложиться в TimeoutMedium и молча ничего не удалить,
-	// поэтому используем TimeoutSlow.
-	ctx, cancel := context.WithTimeout(context.Background(), TimeoutSlow)
-	defer cancel()
-	var cleanupErrors []string
-	for _, command := range []string{
-		"nerdctl container prune --force",
-		"nerdctl image prune --force",
-	} {
-		if _, err := RunWSLWithCancel(ctx, command); err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Sprintf("%s: %v", command, err))
-		}
-	}
-	if _, err := runRootNerdctl(ctx, "volume prune --force"); err != nil {
-		cleanupErrors = append(cleanupErrors, fmt.Sprintf("nerdctl volume prune: %v", err))
-	} else {
-		CDInvalidateVolumesCache()
-	}
-	if _, err := CleanContainerdLogs(); err != nil {
-		cleanupErrors = append(cleanupErrors, fmt.Sprintf("логи: %v", err))
-	}
-	if len(cleanupErrors) > 0 {
-		return fmt.Errorf("очистка после сборки не выполнена: %s", strings.Join(cleanupErrors, "; "))
-	}
-	return nil
+	return RemoveContainerContext(AppContext(), id)
 }
 
 func BuildProject(ctx context.Context, tag string) (string, error) {
-	defer func() {
-		if err := CleanupAfterBuild(); err != nil {
-			fmt.Printf("⚠️ %v\n", err)
-		}
-	}()
 	return RunWSLWithCancel(ctx, BuildComposeCommand("build"))
 }
 
@@ -1544,11 +1453,6 @@ func BuildAndRunProject(ctx context.Context, onLine func(string)) (string, error
 	if err := ensureCNIPluginsInstalled(); err != nil {
 		return "", err
 	}
-	defer func() {
-		if err := CleanupAfterBuild(); err != nil {
-			fmt.Printf("⚠️ %v\n", err)
-		}
-	}()
 
 	notify := func(text string) {
 		fmt.Println(text)
@@ -1710,44 +1614,25 @@ func projectStackStartScript(projectPath, scriptsPath string) string {
 	if composeFile == "" {
 		composeFile = path.Join(scriptsPath, "compose.yaml")
 	}
+	lockName := sanitizeProjectName(GetCdNamespace() + "-" + composeProjectName(projectPath))
 	return fmt.Sprintf(`unset XDG_RUNTIME_DIR CONTAINERD_ROOTLESS_ROOTLESSKIT_FLAGS CONTAINERD_ROOTLESS_ROOTLESSKIT_STATE_DIR CONTAINERD_ROOTLESS_ROOTLESSKIT_NET CONTAINERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER;
 export XDG_RUNTIME_DIR=/run/user/0; mkdir -p /run/user/0; chmod 0700 /run/user/0;
 export CONTAINERD_ADDRESS=%s CONTAINERD_NAMESPACE=%s;
-cd %s && if [ -f backend/config/.env ]; then set -a; . backend/config/.env; set +a; fi;
+cd %s;
 nerdctl() { command nerdctl --address "$CONTAINERD_ADDRESS" --namespace "$CONTAINERD_NAMESPACE" "$@"; };
 compose_file=%s;
-nerdctl compose -f "$compose_file" down --remove-orphans || true;
-nerdctl compose -f "$compose_file" up -d;
-for _svc in soul-dialogue-postgres soul-dialogue-redis soul-dialogue-backend soul-dialogue-worker soul-dialogue-frontend; do
-    nerdctl inspect "$_svc" >/dev/null 2>&1 && nerdctl start "$_svc" 2>/dev/null || true;
-done;
-for attempt in $(seq 1 60); do
-	postgres_id=$(nerdctl ps -q --filter label=com.docker.compose.service=postgres | head -n 1);
-	redis_id=$(nerdctl ps -q --filter label=com.docker.compose.service=redis | head -n 1);
-	postgres_state=$(nerdctl inspect --format '{{.State.Status}}' "$postgres_id" 2>/dev/null || true);
-	redis_state=$(nerdctl inspect --format '{{.State.Status}}' "$redis_id" 2>/dev/null || true);
-	postgres_health=$(nerdctl inspect --format '{{.State.Health.Status}}' "$postgres_id" 2>/dev/null || true);
-	redis_health=$(nerdctl inspect --format '{{.State.Health.Status}}' "$redis_id" 2>/dev/null || true);
-	if [ "$postgres_state" = running ] && [ "$redis_state" = running ] && { [ "$postgres_health" = healthy ] || [ -z "$postgres_health" ] || [ "$postgres_health" = starting ]; } && { [ "$redis_health" = healthy ] || [ -z "$redis_health" ] || [ "$redis_health" = starting ]; }; then
-		break;
-	fi;
-	if [ "$attempt" = 60 ]; then echo 'База данных или Redis ещё не готовы, но контейнеры уже запущены; продолжаем запуск' >&2; break; fi;
-    sleep 1;
-done;
-for attempt in $(seq 1 90); do
-	backend_id=$(nerdctl ps -q --filter label=com.docker.compose.service=backend | head -n 1);
-	worker_id=$(nerdctl ps -q --filter label=com.docker.compose.service=worker | head -n 1);
-	backend_state=$(nerdctl inspect --format '{{.State.Status}}' "$backend_id" 2>/dev/null || true);
-	worker_state=$(nerdctl inspect --format '{{.State.Status}}' "$worker_id" 2>/dev/null || true);
-	backend_health=$(nerdctl inspect --format '{{.State.Health.Status}}' "$backend_id" 2>/dev/null || true);
-	if [ "$backend_state" = running ] && [ "$worker_state" = running ] && { [ "$backend_health" = healthy ] || [ -z "$backend_health" ] || [ "$backend_health" = starting ]; }; then
-		break;
-	fi;
-	if [ "$attempt" = 90 ]; then echo 'Backend/worker уже запущены, health ещё не выставлен; продолжаем без фатального exit' >&2; break; fi;
-    sleep 1;
-done
-	nerdctl ps --format '{{.Names}}\t{{.Status}}'`,
-		rootContainerdAddr, GetCdNamespace(), shellQuote(projectPath), shellQuote(composeFile))
+if [ ! -f "$compose_file" ]; then echo "Compose-файл не найден: $compose_file" >&2; exit 1; fi;
+mkdir -p /run/lock;
+exec 9>/run/lock/containerd-ui-compose-%s.lock;
+if ! flock -xn 9; then echo "Стек уже запускается другим процессом" >&2; exit 1; fi;
+nerdctl compose --project-directory %s -f "$compose_file" up -d --no-build --remove-orphans;
+nerdctl ps --format '{{.Names}}\t{{.Status}}'`,
+		rootContainerdAddr,
+		GetCdNamespace(),
+		shellQuote(ToWSLPath(projectPath)),
+		shellQuote(ToWSLPath(composeFile)),
+		lockName,
+		shellQuote(ToWSLPath(projectPath)))
 }
 
 // oneShotLaunchFailMarker — маркер в выводе скрипта: сам демон не поднялся
@@ -1769,9 +1654,21 @@ func buildProjectImagesOneShotRootScriptWithEnvironment(projectPath, composeFile
 }
 
 func buildProjectImagesOneShotRootScriptWithEnvironmentAndCNIPackage(projectPath, composeFile string, environment Environment, cniPackage string) string {
+	return buildProjectImagesOneShotRootScriptForServices(projectPath, composeFile, environment, cniPackage, nil)
+}
+
+func buildProjectImagesOneShotRootScriptForServices(projectPath, composeFile string, environment Environment, cniPackage string, services []string) string {
 	cniInstallCommand, err := cniPluginInstallCommand(environment, cniPackage, "")
 	if err != nil {
 		cniInstallCommand = ":"
+	}
+	serviceArgs := make([]string, 0, len(services))
+	for _, service := range services {
+		serviceArgs = append(serviceArgs, shellQuote(service))
+	}
+	cleanupCommand := buildkitCleanupScript()
+	if len(services) > 0 {
+		cleanupCommand = ":"
 	}
 	return fmt.Sprintf(`
 set -e
@@ -1785,7 +1682,8 @@ fi
 
 # Используем только системный containerd и его namespace.
 
-SOCK_DIR="/run/buildkit"
+NAMESPACE=%[5]s
+SOCK_DIR="/run/buildkit-$NAMESPACE"
 SOCK="$SOCK_DIR/buildkitd.sock"
 mkdir -p "$SOCK_DIR"
 chmod 777 "$SOCK_DIR"
@@ -1877,25 +1775,26 @@ fi
 BK_PID=$!
 cleanup() { kill "$BK_PID" 2>/dev/null; wait "$BK_PID" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
-for _ in $(seq 1 40); do
+for _ in $(seq 1 120); do
     [ -S "$SOCK" ] && break
     kill -0 "$BK_PID" 2>/dev/null || { echo "%[1]s root buildkitd crashed during startup"; tail -n 40 /tmp/buildkitd-root.log; exit 1; }
     sleep 0.5
 done
-[ -S "$SOCK" ] || { echo "%[1]s root buildkitd socket did not appear within 20s"; tail -n 40 /tmp/buildkitd-root.log; exit 1; }
-for _ in $(seq 1 20); do
+[ -S "$SOCK" ] || { echo "%[1]s root buildkitd socket did not appear within 60s"; tail -n 40 /tmp/buildkitd-root.log; exit 1; }
+for _ in $(seq 1 120); do
     "$BCTL_BIN" --addr "unix://$SOCK" debug workers >/dev/null 2>&1 && break
     sleep 0.5
 done
 "$BCTL_BIN" --addr "unix://$SOCK" debug workers >/dev/null 2>&1 || { echo "%[1]s root buildkitd did not become ready"; tail -n 40 /tmp/buildkitd-root.log; exit 1; }
+echo "BUILDKIT_READY"
 
 export BUILDKIT_HOST="unix://$SOCK"
 export BUILDKIT_STEP_LOG_MAX_SIZE=10000000 BUILDKIT_STEP_LOG_MAX_SPEED=1000000
 
 cd %[2]s
-nerdctl --address %[4]s --namespace %[5]s compose -f %[3]s build --progress=plain
+nerdctl --address %[4]s --namespace %[5]s compose -f %[3]s build --progress=plain %[8]s
 %[6]s
-`, oneShotLaunchFailMarker, shellQuote(projectPath), shellQuote(composeFile), rootContainerdAddr, shellQuote(GetCdNamespace()), buildkitCleanupScript(), cniInstallCommand)
+`, oneShotLaunchFailMarker, shellQuote(ToWSLPath(projectPath)), shellQuote(ToWSLPath(composeFile)), rootContainerdAddr, shellQuote(GetCdNamespace()), cleanupCommand, cniInstallCommand, strings.Join(serviceArgs, " "))
 }
 
 func buildkitCleanupScript() string {
@@ -1917,18 +1816,104 @@ func buildkitCleanupScript() string {
 func buildProjectImagesAsRoot(ctx context.Context, projectPath string, onLine func(string)) (string, error) {
 	composeFile := findProjectComposeFile(projectPath)
 	if composeFile == "" {
-		composeFile = path.Join(NormalizeScriptsPath(projectPath, GetScriptsPath()), "compose.yaml")
+		return "", fmt.Errorf("compose-файл не найден в проекте %s", projectPath)
 	}
 	script := buildProjectImagesOneShotRootScript(projectPath, composeFile)
 	return runWSLAsRootWithCancelStream(ctx, script, onLine)
 }
 
-func GetDBInfo(volumeName string) (string, []string, error) {
-	return CDGetDBInfo(volumeName)
-}
-
 func ListImages() ([]Image, error) {
 	return CDListImages()
+}
+
+func UpdateImageContext(ctx context.Context, ref string) error {
+	ref = strings.TrimSpace(ref)
+	if err := ValidateImageRef(ref); err != nil {
+		return fmt.Errorf("не удалось обновить образ: %w", err)
+	}
+
+	projectPath := GetProjectPath()
+	if projectPath != "" {
+		composeFile := findProjectComposeFile(projectPath)
+		if composeFile != "" {
+			service, err := composeBuildServiceForImage(composeFile, ref)
+			if err != nil {
+				return fmt.Errorf("не удалось определить сервис для образа %s: %w", ref, err)
+			}
+			if service != "" {
+				script := buildProjectImagesOneShotRootScriptForServices(
+					projectPath,
+					composeFile,
+					CurrentEnvironment(),
+					CNIPluginPackage(),
+					[]string{service},
+				)
+				output, err := runWSLAsRootWithCancelStream(ctx, script, nil)
+				if err != nil {
+					if ctx.Err() != nil {
+						return fmt.Errorf("сборка образа %s отменена: %w", ref, ctx.Err())
+					}
+					return fmt.Errorf("не удалось пересобрать образ %s для сервиса %s: %w\n%s", ref, service, err, strings.TrimSpace(CleanWSLUserOutput(output)))
+				}
+				CDInvalidateImagesCache()
+				ClearImageSizeCache()
+				return nil
+			}
+		}
+	}
+
+	if _, err := runRootNerdctl(ctx, "pull "+shellQuote(ref)); err != nil {
+		return fmt.Errorf("не удалось загрузить образ %s: %w", ref, err)
+	}
+	CDInvalidateImagesCache()
+	ClearImageSizeCache()
+	return nil
+}
+
+func imageReferencesMatch(composeImage, containerImage string) bool {
+	normalize := func(image string) (string, bool) {
+		named, err := reference.ParseNormalizedNamed(strings.TrimSpace(image))
+		if err != nil {
+			return strings.TrimSpace(image), false
+		}
+		return reference.TagNameOnly(named).String(), true
+	}
+	normalizedComposeImage, composeOK := normalize(composeImage)
+	normalizedContainerImage, containerOK := normalize(containerImage)
+	if composeOK && containerOK {
+		return normalizedComposeImage == normalizedContainerImage
+	}
+	return strings.TrimSpace(composeImage) == strings.TrimSpace(containerImage)
+}
+
+func composeBuildServiceForImage(composeFile, imageRef string) (string, error) {
+	filesystemComposeFile, _ := projectPathForHostFilesystem(composeFile)
+	data, err := os.ReadFile(filesystemComposeFile)
+	if err != nil {
+		return "", err
+	}
+
+	var compose struct {
+		Services map[string]struct {
+			Image string    `yaml:"image"`
+			Build yaml.Node `yaml:"build"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(data, &compose); err != nil {
+		return "", err
+	}
+	serviceNames := make([]string, 0, len(compose.Services))
+	for serviceName := range compose.Services {
+		serviceNames = append(serviceNames, serviceName)
+	}
+	sort.Strings(serviceNames)
+	for _, serviceName := range serviceNames {
+		service := compose.Services[serviceName]
+		if imageReferencesMatch(service.Image, imageRef) && service.Build.Kind != 0 && service.Build.Tag != "!!null" {
+			return serviceName, nil
+		}
+	}
+	return "", nil
 }
 
 func RemoveImage(id string) error {
@@ -1944,7 +1929,7 @@ func ListVolumes() ([]Volume, error) {
 	return CDListVolumes()
 }
 
-func GetVolumeSizes(ctx context.Context, volumes []Volume) map[string]string {
+func GetVolumeSizes(ctx context.Context, volumes []Volume) (map[string]string, error) {
 	return CDGetVolumeSizes(ctx, volumes)
 }
 
@@ -1953,11 +1938,11 @@ func RemoveVolume(name string) error {
 }
 
 func GetContainerLogs(id string, tail int) (string, error) {
-	return CDGetContainerLogs(id, tail)
+	return CDGetContainerLogsContext(AppContext(), id, tail)
 }
 
 func GetContainerLogsWithTimestamp(id string, tail int) (string, string, error) {
-	return CDGetContainerLogsWithTimestamp(id, tail)
+	return CDGetContainerLogsWithTimestampContext(AppContext(), id, tail)
 }
 
 func GetContainerLogEntriesSince(ctx context.Context, id, since string) ([]ContainerLogEntry, error) {
@@ -2030,29 +2015,40 @@ printf 'Logs limited: %s; container logs 50M\n' "$log_status"
 var cleanCache = struct {
 	sync.RWMutex
 	data      string
-	err       error
 	timestamp time.Time
 }{
 	timestamp: time.Now().Add(-20 * time.Second),
 }
 
-func CleanNerdctlCache() (string, error) {
+func cachedNerdctlCleanResult() (string, bool) {
 	cleanCache.RLock()
-	if cleanCache.data != "" && time.Since(cleanCache.timestamp) < 10*time.Second {
-		result := cleanCache.data
-		err := cleanCache.err
-		cleanCache.RUnlock()
-		return result, err
+	defer cleanCache.RUnlock()
+	if cleanCache.data == "" || time.Since(cleanCache.timestamp) >= 10*time.Second {
+		return "", false
 	}
-	cleanCache.RUnlock()
+	return cleanCache.data, true
+}
+
+func cacheNerdctlCleanResult(result string, err error) {
+	cleanCache.Lock()
+	defer cleanCache.Unlock()
+	if err != nil {
+		cleanCache.data = ""
+		cleanCache.timestamp = time.Time{}
+		return
+	}
+	cleanCache.data = result
+	cleanCache.timestamp = time.Now()
+}
+
+func CleanNerdctlCache() (string, error) {
+	if result, cached := cachedNerdctlCleanResult(); cached {
+		return result, nil
+	}
 
 	if !CheckBuildkitd() {
 		err := fmt.Errorf("BuildKitd не запущен: запустите BuildKitd и повторите очистку кэша")
-		cleanCache.Lock()
-		cleanCache.data = ""
-		cleanCache.err = err
-		cleanCache.timestamp = time.Now()
-		cleanCache.Unlock()
+		cacheNerdctlCleanResult("", err)
 		return "", err
 	}
 
@@ -2061,11 +2057,7 @@ func CleanNerdctlCache() (string, error) {
 	if err == nil && strings.TrimSpace(res) == "" {
 		res = "Система чиста — нечего удалять"
 	}
-	cleanCache.Lock()
-	cleanCache.data = res
-	cleanCache.err = err
-	cleanCache.timestamp = time.Now()
-	cleanCache.Unlock()
+	cacheNerdctlCleanResult(res, err)
 	return res, err
 }
 
@@ -2077,6 +2069,8 @@ func CleanUnusedVolumes(ctx context.Context) (string, error) {
 
 	var lines []string
 	removed, skipped := 0, 0
+	projectName := composeProjectName(GetProjectPath())
+	dbVolume := GetDBVolumeName()
 	for _, volume := range unused {
 		select {
 		case <-ctx.Done():
@@ -2084,7 +2078,7 @@ func CleanUnusedVolumes(ctx context.Context) (string, error) {
 		default:
 		}
 
-		if IsProtectedVolumeName(volume.Name) {
+		if isProtectedVolumeName(volume.Name, projectName, dbVolume) {
 			lines = append(lines, "Пропущен защищённый том: "+volume.Name)
 			skipped++
 			continue
@@ -2107,7 +2101,7 @@ func CleanUnusedVolumes(ctx context.Context) (string, error) {
 
 		removed++
 		lines = append(lines, "Удалён том: "+volume.Name)
-		for _, path := range volumeRemovalTargets(volume.Name, mountpoint) {
+		for _, path := range volumeRemovalTargets(mountpoint) {
 			if _, err := runWSLAsRootWithTimeout("if [ -e "+shellQuote(path)+" ]; then rm -rf "+shellQuote(path)+"; fi; true", TimeoutMedium); err != nil {
 				lines = append(lines, "Не удалось удалить файлы тома "+volume.Name+": "+err.Error())
 			}
@@ -2136,13 +2130,13 @@ func CleanUnusedNetworks(ctx context.Context) (string, error) {
 	return result, nil
 }
 
-var protectedNetworkPrefixes = []string{"soul-dialogue", "containerd_soul-dialogue"}
-
 func unusedNetworkCleanupScript() string {
-	var protectedCases []string
-	for _, prefix := range protectedNetworkPrefixes {
-		protectedCases = append(protectedCases, prefix, prefix+"-*")
+	projectName := composeProjectName(GetProjectPath())
+	protectedCases := []string{
+		projectName, projectName + "-*", projectName + "_*",
+		"containerd_" + projectName, "containerd_" + projectName + "-*", "containerd_" + projectName + "_*",
 	}
+	protectedCases = uniqueStrings(protectedCases)
 	return fmt.Sprintf(`
 all_nets=$(nerdctl network ls --format '{{.Name}}' 2>/dev/null)
 if [ -z "$all_nets" ]; then
@@ -2158,6 +2152,10 @@ removed=0
 for net in $all_nets; do
 	net=$(echo "$net" | xargs)
 	[ -z "$net" ] && continue
+	if [ "$net" = %s ]; then
+		echo "Пропущена защищённая сеть: $net"
+		continue
+	fi
 	case "$net" in
 		%s)
 			echo "Пропущена защищённая сеть: $net"
@@ -2184,7 +2182,24 @@ if [ $removed -eq 0 ]; then
 else
 	echo "Удалено неиспользуемых сетей: $removed"
 fi
-	`, strings.Join(protectedCases, "|"))
+	`, shellQuote(GetDeployNetwork()), strings.Join(protectedCases, "|"))
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
 }
 
 func CleanUntaggedImages(ctx context.Context) (string, error) {
@@ -2231,14 +2246,29 @@ func GetStats() ([]ContainerStat, error) {
 }
 
 type SystemResources struct {
-	RAMTotal  string
-	RAMUsed   string
-	RAMFree   string
-	CPUCores  string
-	CPULoad   string
-	DiskTotal string
-	DiskUsed  string
-	DiskFree  string
+	RAMTotal         string
+	RAMUsed          string
+	RAMFree          string
+	CPUCores         string
+	CPULoad          string
+	CPUPercent       float64
+	CPUPercentValid  bool
+	DiskTotal        string
+	DiskUsed         string
+	DiskFree         string
+	cpuCounters      cpuCounters
+	cpuCountersValid bool
+}
+
+type cpuCounters struct {
+	total uint64
+	idle  uint64
+}
+
+var cpuUsageState struct {
+	sync.Mutex
+	previous cpuCounters
+	valid    bool
 }
 
 type ResourceSnapshot struct {
@@ -2266,7 +2296,7 @@ func GetSystemResources() (*SystemResources, error) {
 	sysResCache.RUnlock()
 
 	out, err := RunWSL(
-		"free -h | grep Mem && echo '---CPU---' && awk '/^processor[[:space:]]*:/ { count++ } END { print count+0 }' /proc/cpuinfo && cat /proc/loadavg && echo '---DISK---' && df -h / | tail -1",
+		"free -h | grep Mem && echo '---CPU---' && awk '/^processor[[:space:]]*:/ { count++ } END { print count+0 }' /proc/cpuinfo && head -n 1 /proc/stat && cat /proc/loadavg && echo '---DISK---' && df -h / | tail -1",
 	)
 	if err != nil {
 		return nil, err
@@ -2275,6 +2305,7 @@ func GetSystemResources() (*SystemResources, error) {
 	if err != nil {
 		return nil, err
 	}
+	updateCPUUsage(result)
 	sysResCache.Lock()
 	sysResCache.data = result
 	sysResCache.timestamp = time.Now()
@@ -2295,10 +2326,10 @@ func GetResourceSnapshot() ResourceSnapshot {
 	}
 	sysResCache.RUnlock()
 	if statsCached && snapshot.System != nil {
-		GlobalCacheManager.RecordHit("stats")
+		statsCacheMetrics.Hits.Add(1)
 		return snapshot
 	}
-	GlobalCacheManager.RecordMiss("stats")
+	statsCacheMetrics.Misses.Add(1)
 
 	command := "printf '__RESOURCE_STATS_BEGIN__\\n'; " +
 		rootNerdctlCommand("stats --no-stream --format '{{json .}}'") +
@@ -2307,13 +2338,13 @@ func GetResourceSnapshot() ResourceSnapshot {
 		"printf '__SYSTEM_RESOURCES_BEGIN__\\n'; " +
 		"free -h | grep Mem; printf '\\n---CPU---\\n'; " +
 		"awk '/^processor[[:space:]]*:/ { count++ } END { print count+0 }' /proc/cpuinfo; " +
-		"cat /proc/loadavg; printf '\\n---DISK---\\n'; df -h / | tail -1; " +
+		"head -n 1 /proc/stat; cat /proc/loadavg; printf '\\n---DISK---\\n'; df -h / | tail -1; " +
 		"printf '\\n__SYSTEM_RESOURCES_END__\\n'"
 	out, err := RunWSLAsRootWithTimeout(command, 30*time.Second)
 	if err != nil {
 		if !statsCached {
 			snapshot.StatsErr = err
-			GlobalCacheManager.RecordError("stats")
+			statsCacheMetrics.Errors.Add(1)
 		}
 		if snapshot.System == nil {
 			snapshot.SystemErr = err
@@ -2325,7 +2356,7 @@ func GetResourceSnapshot() ResourceSnapshot {
 		statsOutput, ok := extractResourceSection(out, "__RESOURCE_STATS_BEGIN__", "__RESOURCE_STATS_END__")
 		if !ok || strings.Contains(statsOutput, "__RESOURCE_STATS_ERROR__") {
 			snapshot.StatsErr = fmt.Errorf("не удалось получить статистику контейнеров")
-			GlobalCacheManager.RecordError("stats")
+			statsCacheMetrics.Errors.Add(1)
 		} else {
 			snapshot.Stats = parseContainerStatsOutput(statsOutput)
 			statsCache.Set(snapshot.Stats)
@@ -2341,9 +2372,11 @@ func GetResourceSnapshot() ResourceSnapshot {
 			if parseErr != nil {
 				snapshot.SystemErr = parseErr
 			} else {
+				updateCPUUsage(resources)
 				snapshot.System = resources
 				sysResCache.Lock()
-				sysResCache.data = resources
+				cachedResources := *resources
+				sysResCache.data = &cachedResources
 				sysResCache.timestamp = time.Now()
 				sysResCache.Unlock()
 			}
@@ -2379,9 +2412,19 @@ func parseSystemResources(out string) (*SystemResources, error) {
 	}
 	cpuParts := strings.Split(parts[1], "---DISK---")
 	var cpuCores, cpuLoad string
+	var currentCPUCounters cpuCounters
+	var currentCPUCountersValid bool
 	if len(cpuParts) >= 1 {
 		cpuLines := strings.Split(strings.TrimSpace(cpuParts[0]), "\n")
-		if len(cpuLines) >= 2 {
+		if len(cpuLines) >= 3 {
+			cpuCores = strings.TrimSpace(cpuLines[0])
+			currentCPUCounters, currentCPUCountersValid = parseCPUCounters(cpuLines[1])
+			loadFields := strings.Fields(cpuLines[2])
+			if len(loadFields) >= 3 {
+				cpuLoad = loadFields[0] + " " + loadFields[1] + " " + loadFields[2]
+			}
+		} else if len(cpuLines) >= 2 {
+			// Accept the legacy output while older callers/tests transition.
 			cpuCores = strings.TrimSpace(cpuLines[0])
 			loadFields := strings.Fields(cpuLines[1])
 			if len(loadFields) >= 3 {
@@ -2399,16 +2442,67 @@ func parseSystemResources(out string) (*SystemResources, error) {
 		}
 	}
 	result := &SystemResources{
-		RAMTotal:  ramTotal,
-		RAMUsed:   ramUsed,
-		RAMFree:   ramFree,
-		CPUCores:  cpuCores,
-		CPULoad:   cpuLoad,
-		DiskTotal: diskTotal,
-		DiskUsed:  diskUsed,
-		DiskFree:  diskFree,
+		RAMTotal:         ramTotal,
+		RAMUsed:          ramUsed,
+		RAMFree:          ramFree,
+		CPUCores:         cpuCores,
+		CPULoad:          cpuLoad,
+		DiskTotal:        diskTotal,
+		DiskUsed:         diskUsed,
+		DiskFree:         diskFree,
+		cpuCounters:      currentCPUCounters,
+		cpuCountersValid: currentCPUCountersValid,
 	}
 	return result, nil
+}
+
+func parseCPUCounters(line string) (cpuCounters, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return cpuCounters{}, false
+	}
+
+	var counters cpuCounters
+	for index, field := range fields[1:] {
+		value, err := strconv.ParseUint(field, 10, 64)
+		if err != nil {
+			return cpuCounters{}, false
+		}
+		// Guest and guest_nice are already included in user and nice.
+		if index < 8 {
+			counters.total += value
+		}
+		if index == 3 || index == 4 {
+			counters.idle += value
+		}
+	}
+	return counters, true
+}
+
+func cpuUsagePercent(previous, current cpuCounters) (float64, bool) {
+	if current.total <= previous.total || current.idle < previous.idle {
+		return 0, false
+	}
+	totalDelta := current.total - previous.total
+	idleDelta := current.idle - previous.idle
+	if idleDelta > totalDelta {
+		return 0, false
+	}
+	return float64(totalDelta-idleDelta) * 100 / float64(totalDelta), true
+}
+
+func updateCPUUsage(resources *SystemResources) {
+	if resources == nil || !resources.cpuCountersValid {
+		return
+	}
+
+	cpuUsageState.Lock()
+	defer cpuUsageState.Unlock()
+	if cpuUsageState.valid {
+		resources.CPUPercent, resources.CPUPercentValid = cpuUsagePercent(cpuUsageState.previous, resources.cpuCounters)
+	}
+	cpuUsageState.previous = resources.cpuCounters
+	cpuUsageState.valid = true
 }
 
 var dateCache = newBoundedStringCache(1*time.Hour, 500)
@@ -2441,85 +2535,8 @@ func GetContainerConfig(id string) (*ContainerConfig, error) {
 	return CDGetContainerConfig(id)
 }
 
-func UpdateContainerImage(id string, newImage string) (string, error) {
-	var logs []string
-	logs = append(logs, "📋 Получение конфигурации контейнера...")
-	config, err := GetContainerConfig(id)
-	if err != nil {
-		return strings.Join(logs, "\n"), fmt.Errorf("не удалось получить конфигурацию: %w", err)
-	}
-	logs = append(logs, "✅ Конфигурация получена: "+config.Name)
-
-	logs = append(logs, "🛑 Остановка контейнера...")
-	if err := CDStopContainer(id); err != nil {
-		logs = append(logs, "⚠️ Не удалось остановить через gRPC, пробуем принудительно...")
-		_, _ = RunWSL(fmt.Sprintf("nerdctl kill %s 2>/dev/null", shellQuote(id)))
-		time.Sleep(1 * time.Second)
-	}
-
-	logs = append(logs, "🗑️ Удаление старого контейнера...")
-	if err := CDRemoveContainer(id); err != nil {
-		_, err = RunWSL(fmt.Sprintf("nerdctl rm -f %s 2>/dev/null", shellQuote(id)))
-		if err != nil {
-			return strings.Join(logs, "\n"), fmt.Errorf("не удалось удалить контейнер: %w", err)
-		}
-	}
-
-	if config.Image != "" && config.Image != newImage {
-		logs = append(logs, "🗑️ Удаление старого образа...")
-		if err := CDRemoveImage(config.Image); err != nil {
-			logs = append(logs, "⚠️ Не удалось удалить старый образ — продолжим")
-		}
-	}
-	CDInvalidateContainersCache()
-	CDInvalidateImagesCache()
-
-	logs = append(logs, "⬇️  Загрузка нового образа: "+newImage)
-	pullOut, err := RunWSL(fmt.Sprintf("nerdctl pull %s", shellQuote(newImage)))
-	if err != nil {
-		return strings.Join(logs, "\n"), fmt.Errorf("не удалось загрузить образ: %w", err)
-	}
-	if pullOut != "" {
-		lines := strings.Split(pullOut, "\n")
-		for _, line := range lines {
-			if strings.Contains(line, "Pulling") || strings.Contains(line, "Downloading") {
-				logs = append(logs, "  "+line)
-			}
-		}
-	}
-	logs = append(logs, "✅ Образ загружен")
-
-	logs = append(logs, "🔄 Пересоздание контейнера...")
-	runCmd := fmt.Sprintf("nerdctl run -d --name %s", config.Name)
-	for _, vol := range config.Volumes {
-		runCmd += fmt.Sprintf(" -v %s", vol)
-	}
-	if config.Ports != "" {
-		runCmd += fmt.Sprintf(" -p %s", config.Ports)
-	}
-	for _, env := range config.Env {
-		runCmd += fmt.Sprintf(" -e %s", env)
-	}
-	for k, v := range config.Labels {
-		runCmd += fmt.Sprintf(" --label %s=%s", k, v)
-	}
-	if config.Network != "" && config.Network != "default" {
-		runCmd += fmt.Sprintf(" --network %s", config.Network)
-	}
-	if cpu := GetDefaultCPU(); cpu != "" {
-		runCmd += fmt.Sprintf(" --cpus=%s", cpu)
-	}
-	if mem := GetDefaultMemory(); mem != "" {
-		runCmd += fmt.Sprintf(" --memory=%s", mem)
-	}
-	runCmd += " " + shellQuote(newImage)
-	logs = append(logs, "🚀 Выполняю: "+runCmd)
-	_, err = RunWSL(runCmd)
-	if err != nil {
-		return strings.Join(logs, "\n"), fmt.Errorf("не удалось пересоздать контейнер: %w", err)
-	}
-	logs = append(logs, "✅ Контейнер пересоздан успешно!")
-	return strings.Join(logs, "\n"), nil
+func GetContainerConfigContext(ctx context.Context, id string) (*ContainerConfig, error) {
+	return CDGetContainerConfigContext(ctx, id)
 }
 
 func CleanBuildkitCache(ctx context.Context) (string, error) {

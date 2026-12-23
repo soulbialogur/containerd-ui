@@ -1,6 +1,6 @@
 # Configuration
 
-The application stores its settings in `config.json`, next to `containerd-ui.exe`.
+The application stores its settings in `config.json` next to `containerd-ui.exe`. If that file does not exist, it uses `%APPDATA%\ContainerdUI\config.json`.
 
 ## How System Access Works
 
@@ -32,6 +32,7 @@ Example configuration file:
   "volumes_cache_ttl": 5,
   "auto_refresh_interval": 3,
   "economy_mode": false,
+  "close_wsl_mode": "ask",
   "squash_layers": false,
   "compression": "zstd",
   "compression_level": 6,
@@ -68,7 +69,7 @@ Example configuration file:
 | `cd_port` | gRPC port for the container runtime (`containerd`) | `50051` |
 | `cd_namespace` | Namespace for the containerd API | `default` |
 | `scripts_path` | Subdirectory containing container operation scripts | `scripts/containerd` |
-| `db_volume_name` | PostgreSQL volume name shown in the Database tab | `""` |
+| `db_volume_name` | Additional volume name protected from automated cleanup | `""` |
 | `containerd_service` | OpenRC service name for the container runtime | `containerd` |
 | `nerdctl_path` | Path to `nerdctl`; if empty, `PATH` is used | `""` |
 | `log_tail` | Number of log lines shown in the UI | `100` |
@@ -78,13 +79,14 @@ Example configuration file:
 | `volumes_cache_ttl` | Volume list cache TTL in seconds | `5` |
 | `auto_refresh_interval` | Automatic refresh interval in seconds | `3` |
 | `economy_mode` | Disable background updates for inactive tabs | `false` |
+| `close_wsl_mode` | Behavior when closing the app: `shutdown`, `keep`, or `ask` | `ask` |
 | `squash_layers` | Squash layers during builds with `--squash` | `false` |
 | `compression` | Compression type (`gzip`, `zstd`, `none`) | `zstd` |
 | `compression_level` | Compression level from 1 to 9 | `6` |
 | `max_wsl_cache_size` | Maximum WSL cache size in bytes; `0` disables the cache | `10485760` |
 | `wsl_cache_cleanup_at` | Cache entry limit; `0` disables the count limit | `25` |
-| `default_cpu_limit` | CPU limit for new containers, for example `"0.5"`; applies when creating containers, including image updates | `""` |
-| `default_memory_limit` | Memory limit for new containers, for example `"512m"`; applies when creating containers, including image updates | `""` |
+| `default_cpu_limit` | CPU limit for new containers, for example `"0.5"` | `""` |
+| `default_memory_limit` | Memory limit for new containers, for example `"512m"` | `""` |
 | `max_parallelism` | Maximum concurrent builds; `0` = unlimited | `0` |
 | `container_operation_concurrency` | Number of concurrent container start/stop/remove operations. Read through `GetContainerOperationConcurrency()` and used for bulk container actions | `4` |
 | `buildkit_cache_ttl` | Remove BuildKit cache entries older than N hours; `0` disables age-based cleanup | `24` |
@@ -181,6 +183,16 @@ This flag is useful when:
 
 When `economy_mode` is enabled, inactive tabs pause timers and background requests, making the UI quieter and reducing system activity.
 
+### `close_wsl_mode`
+
+Choose this option in the Settings tab to control what happens to WSL2 when the application closes. The selection is saved to the active `config.json` immediately, without clicking Save:
+
+- `shutdown` — run `wsl --shutdown` and stop all running WSL distributions;
+- `keep` — close the application without explicitly stopping WSL;
+- `ask` — prompt each time before closing (default).
+
+`wsl --shutdown` affects all running distributions, not only the one selected in the application.
+
 ## Reserved / Legacy Fields
 
 `config.json` may contain fields kept only for backward compatibility. They are not used by the current UI and normally should not be edited manually:
@@ -274,6 +286,7 @@ All settings can be changed from the Settings tab:
 - set the Let's Encrypt email;
 - configure services, internal ports, and limits;
 - enable or disable resource-saving mode.
+- choose whether to stop WSL2, keep it running, or ask on application close.
 
 ## After Editing `config.json` Manually
 

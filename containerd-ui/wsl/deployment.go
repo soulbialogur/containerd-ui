@@ -3,6 +3,7 @@ package wsl
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,7 +167,7 @@ func DeployDomain(ctx context.Context, domain, backendPrefix string, publishBack
 
 	switch proxy {
 	case "cloudflare":
-		output, err := deployWithCloudflare(ctx, projectPath, domain, backendPrefix, publishBackend, publishFrontend)
+		output, err := deployWithCloudflare(ctx, projectPath)
 		if err != nil {
 			return "", fmt.Errorf("ошибка запуска Cloudflare Tunnel: %w\nСервисы не запущены. Исправьте ошибку и попробуйте снова", err)
 		}
@@ -231,6 +233,13 @@ func proxyComposeProjectDir(projectPath string) string {
 	return filepath.Join(projectPath, ".containerd-data")
 }
 
+func composeProjectDirectory(projectPath, composePath string) string {
+	if filepath.Clean(filepath.Dir(composePath)) == filepath.Clean(proxyComposeProjectDir(projectPath)) {
+		return proxyComposeProjectDir(projectPath)
+	}
+	return projectPath
+}
+
 func verifyRunningContainers(ctx context.Context, projectPath, composePath string, serviceNames ...string) error {
 	if len(serviceNames) == 0 {
 		return nil
@@ -238,7 +247,7 @@ func verifyRunningContainers(ctx context.Context, projectPath, composePath strin
 
 	command := fmt.Sprintf(
 		"nerdctl compose --project-directory %s -f %s ps --format json",
-		strconv.Quote(ToWSLPath(proxyComposeProjectDir(projectPath))),
+		shellQuote(ToWSLPath(composeProjectDirectory(projectPath, composePath))),
 		shellQuote(ToWSLPath(composePath)),
 	)
 	output, err := RunWSLWithCancel(ctx, command)
@@ -274,10 +283,6 @@ func deployWithTraefik(ctx context.Context, projectPath, domain, backendPrefix s
 	if err := os.MkdirAll(traefikDir, 0700); err != nil {
 		return "", fmt.Errorf("не удалось создать каталог Traefik: %w", err)
 	}
-	if err := ensureACMEStorage(filepath.Join(traefikDir, "acme.json")); err != nil {
-		return "", fmt.Errorf("не удалось подготовить хранилище сертификатов: %w", err)
-	}
-
 	dynamic, err := buildTraefikDynamicConfig(domain, backendPrefix, publishBackend, publishFrontend, https)
 	if err != nil {
 		return "", err
@@ -307,9 +312,12 @@ func deployWithTraefik(ctx context.Context, projectPath, domain, backendPrefix s
 	composePath := filepath.Join(projectPath, ".containerd-data", "traefik-compose.yaml")
 	wslProjectPath := ToWSLPath(proxyComposeProjectDir(projectPath))
 	wslComposePath := ToWSLPath(composePath)
+	if output, err := initializeACMEStorage(ctx); err != nil {
+		return strings.TrimSpace(output), fmt.Errorf("не удалось подготовить защищённое хранилище сертификатов: %w", err)
+	}
 	command := fmt.Sprintf(
 		"nerdctl compose --project-directory %s -f %s up -d traefik",
-		strconv.Quote(wslProjectPath),
+		shellQuote(wslProjectPath),
 		shellQuote(wslComposePath),
 	)
 	traefikOutput, err := RunWSLWithCancel(ctx, command)
@@ -322,23 +330,38 @@ func deployWithTraefik(ctx context.Context, projectPath, domain, backendPrefix s
 	return strings.TrimSpace(traefikOutput), nil
 }
 
-func deployWithCloudflare(ctx context.Context, projectPath, domain, backendPrefix string, publishBackend, publishFrontend bool) (string, error) {
+func initializeACMEStorage(ctx context.Context) (string, error) {
+	volumeName := composeProjectName(GetProjectPath()) + "-traefik-acme"
+	volumeOutput, err := RunWSLWithCancel(ctx, "nerdctl volume create "+shellQuote(volumeName))
+	if err != nil {
+		return volumeOutput, fmt.Errorf("не удалось создать volume %s: %w", volumeName, err)
+	}
+
+	initCommand := acmeStorageInitCommand(volumeName)
+	initOutput, err := RunWSLWithCancel(ctx, initCommand)
+	if err != nil {
+		return strings.TrimSpace(volumeOutput + "\n" + initOutput),
+			fmt.Errorf("не удалось установить права 600 на %s/acme.json: %w", volumeName, err)
+	}
+	return strings.TrimSpace(volumeOutput + "\n" + initOutput), nil
+}
+
+func acmeStorageInitCommand(volumeName string) string {
+	return fmt.Sprintf(
+		"nerdctl run --rm --network none --volume %s alpine:3.22 sh -c %s",
+		shellQuote(volumeName+":/data"),
+		shellQuote("touch /data/acme.json && chmod 600 /data/acme.json"),
+	)
+}
+
+func deployWithCloudflare(ctx context.Context, projectPath string) (string, error) {
 	cfDir := filepath.Join(projectPath, ".containerd-data", "cloudflare")
 	if err := os.MkdirAll(cfDir, 0700); err != nil {
 		return "", fmt.Errorf("не удалось создать каталог Cloudflare: %w", err)
 	}
 
-	credentialsPath := filepath.Join(cfDir, "credentials.json")
-	if _, err := os.Stat(credentialsPath); os.IsNotExist(err) {
-		return "", fmt.Errorf("файл credentials.json не найден в %s\nПолучите JSON-токен: Cloudflare Dashboard → Zero Trust → Networks → Tunnels → Save or manage → JSON token", cfDir)
-	}
-
-	cfConfig, err := renderCloudflareConfig(domain, backendPrefix, publishBackend, publishFrontend)
-	if err != nil {
-		return "", fmt.Errorf("не удалось создать конфигурацию Cloudflare: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(cfDir, "config.json"), []byte(cfConfig), 0644); err != nil {
-		return "", fmt.Errorf("не удалось записать config.json: %w", err)
+	if err := ValidateCloudflareToken(projectPath); err != nil {
+		return "", err
 	}
 
 	composeConfig, err := renderCloudflareCompose()
@@ -354,12 +377,12 @@ func deployWithCloudflare(ctx context.Context, projectPath, domain, backendPrefi
 	wslComposePath := ToWSLPath(composePath)
 	command := fmt.Sprintf(
 		"nerdctl compose --project-directory %s -f %s up -d cloudflared",
-		strconv.Quote(wslProjectPath),
+		shellQuote(wslProjectPath),
 		shellQuote(wslComposePath),
 	)
 	composeOutput, err := RunWSLWithCancel(ctx, command)
 	if err != nil {
-		return "", fmt.Errorf("не удалось запустить контейнер cloudflared: %w\nПроверьте JSON-токен и DNS-домен. Команда tunnel create не используется, потому что токен должен быть создан заранее в Cloudflare Dashboard", err)
+		return "", fmt.Errorf("не удалось запустить контейнер cloudflared: %w\nПроверьте Tunnel token и настройку публичного hostname в Cloudflare Dashboard", err)
 	}
 	if err := verifyRunningContainers(ctx, projectPath, filepath.Join(projectPath, ".containerd-data", "cloudflare-compose.yaml"), "cloudflared"); err != nil {
 		return strings.TrimSpace(composeOutput), err
@@ -436,52 +459,57 @@ func isLocalPortOccupied(host string, port int) bool {
 	return true
 }
 
-func ValidateCloudflareCredentials(projectPath string) error {
-	credentialsPath := filepath.Join(projectPath, ".containerd-data", "cloudflare", "credentials.json")
-	if _, err := os.Stat(credentialsPath); os.IsNotExist(err) {
-		return fmt.Errorf("токен Tunnel не найден. Вставьте токен в поле ниже")
+func ValidateCloudflareToken(projectPath string) error {
+	tokenPath := filepath.Join(projectPath, ".containerd-data", "cloudflare", "tunnel-token")
+	token, err := os.ReadFile(tokenPath)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("токен Tunnel не найден. Вставьте JWT-токен в поле ниже")
 	}
-
-	cmd := fmt.Sprintf(
-		"cloudflared tunnel list --credentials-file %s --loglevel fatal 2>&1",
-		shellQuote(ToWSLPath(credentialsPath)),
-	)
-	output, err := RunWSLWithCancel(context.Background(), cmd)
 	if err != nil {
-		_ = os.Remove(credentialsPath)
-		msg := strings.TrimSpace(output)
-		if msg == "" {
-			msg = "не удалось проверить токен Cloudflare Tunnel"
+		return fmt.Errorf("не удалось прочитать токен Cloudflare Tunnel: %w", err)
+	}
+	return validateCloudflareToken(string(token))
+}
+
+func validateCloudflareToken(token string) error {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return fmt.Errorf("некорректный JWT-токен Cloudflare Tunnel")
+	}
+	for index, part := range parts {
+		decoded, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil || len(decoded) == 0 {
+			return fmt.Errorf("некорректный JWT-токен Cloudflare Tunnel")
 		}
-		return fmt.Errorf("токен Cloudflare Tunnel недействителен или истёк: %s", msg)
+		if index < 2 && !json.Valid(decoded) {
+			return fmt.Errorf("некорректный JWT-токен Cloudflare Tunnel")
+		}
 	}
 	return nil
 }
 
-func SaveCloudflareToken(projectPath, tokenJSON string) error {
+func SaveCloudflareToken(projectPath, token string) error {
+	if err := validateCloudflareToken(token); err != nil {
+		return err
+	}
+
 	cfDir := filepath.Join(projectPath, ".containerd-data", "cloudflare")
 	if err := os.MkdirAll(cfDir, 0700); err != nil {
 		return fmt.Errorf("не удалось создать каталог Cloudflare: %w", err)
 	}
 
-	var parsed map[string]interface{}
-	if err := json.Unmarshal([]byte(tokenJSON), &parsed); err != nil {
-		return fmt.Errorf("некорректный JSON токен: %w", err)
-	}
-
-	credentialsPath := filepath.Join(cfDir, "credentials.json")
-	if err := os.WriteFile(credentialsPath, []byte(tokenJSON), 0600); err != nil {
+	tokenPath := filepath.Join(cfDir, "tunnel-token")
+	if err := os.WriteFile(tokenPath, []byte(strings.TrimSpace(token)), 0600); err != nil {
 		return fmt.Errorf("не удалось сохранить токен: %w", err)
 	}
-	if err := ValidateCloudflareCredentials(projectPath); err != nil {
-		_ = os.Remove(credentialsPath)
-		return err
+	if err := os.Chmod(tokenPath, 0600); err != nil {
+		return fmt.Errorf("не удалось защитить файл токена: %w", err)
 	}
 	return nil
 }
 
 func CheckCloudflareToken(projectPath string) error {
-	return ValidateCloudflareCredentials(projectPath)
+	return ValidateCloudflareToken(projectPath)
 }
 
 func CheckDeploymentPrerequisites(ctx context.Context) error {
@@ -496,49 +524,17 @@ func CheckDeploymentPrerequisites(ctx context.Context) error {
 		}
 	}
 
-	proxy := GetDeploymentProxy()
-	if proxy == "cloudflare" {
-		cmd := "which cloudflared >/dev/null 2>&1 && echo OK || echo MISSING"
-		output, err := RunWSLWithCancel(ctx, cmd)
-		if err != nil || strings.TrimSpace(output) != "OK" {
-			missing = append(missing, "cloudflared")
-		}
-	}
-
 	if len(missing) > 0 {
-		var msg string
-		switch proxy {
-		case "cloudflare":
-			msg = "В WSL не найдены необходимые инструменты:\n\n"
-			for _, m := range missing {
-				msg += fmt.Sprintf("  ❌ %s\n", m)
-			}
-			msg += "\n📦 Установите через:\n"
-			msg += "  " + PkgInstallCommand("nerdctl", "containerd", "build-essential") + "\n"
-			msg += "  cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/\n"
-		default:
-			msg = "В WSL не найдены необходимые инструменты:\n\n"
-			for _, m := range missing {
-				msg += fmt.Sprintf("  ❌ %s\n", m)
-			}
-			msg += "\n📦 Установите через:\n"
-			msg += "  " + PkgInstallCommand("nerdctl", "containerd", "build-essential") + "\n"
+		msg := "В WSL не найдены необходимые инструменты:\n\n"
+		for _, m := range missing {
+			msg += fmt.Sprintf("  ❌ %s\n", m)
 		}
+		msg += "\n📦 Установите через:\n"
+		msg += "  " + PkgInstallCommand("nerdctl", "containerd", "build-essential") + "\n"
 		return fmt.Errorf("%s", msg)
 	}
 
 	return nil
-}
-
-func ensureACMEStorage(path string) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600)
-	if err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0600)
 }
 
 func ensureDeploymentNetwork(ctx context.Context) error {
@@ -657,7 +653,7 @@ func ensureDeploymentServices(ctx context.Context, projectPath string, backend, 
 	}
 	command := fmt.Sprintf(
 		"nerdctl compose --project-directory %s -f %s up -d %s",
-		strconv.Quote(ToWSLPath(projectPath)),
+		shellQuote(ToWSLPath(projectPath)),
 		shellQuote(ToWSLPath(composePath)),
 		strings.Join(services, " "),
 	)
@@ -677,8 +673,16 @@ func findProjectComposeFile(projectPath string) string {
 		return ""
 	}
 
+	filesystemProjectPath, isWSLPath := projectPathForHostFilesystem(projectPath)
+	resultPath := func(filePath string) string {
+		if isWSLPath {
+			return ToWSLPath(filePath)
+		}
+		return filePath
+	}
+
 	checked := make(map[string]struct{})
-	for cur := projectPath; cur != "" && cur != "."; {
+	for cur := filesystemProjectPath; cur != "" && cur != "."; {
 		if _, seen := checked[cur]; seen {
 			break
 		}
@@ -687,7 +691,7 @@ func findProjectComposeFile(projectPath string) string {
 		for _, name := range []string{"compose.yaml", "docker-compose.yml"} {
 			candidate := path.Join(cur, name)
 			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				return candidate
+				return resultPath(candidate)
 			}
 		}
 
@@ -698,16 +702,33 @@ func findProjectComposeFile(projectPath string) string {
 		cur = parent
 	}
 
-	scriptsPath := NormalizeScriptsPath(projectPath, GetScriptsPath())
+	scriptsPath := NormalizeScriptsPath(filesystemProjectPath, GetScriptsPath())
+	scriptsPath, _ = projectPathForHostFilesystem(scriptsPath)
 	for _, candidate := range []string{
 		path.Join(scriptsPath, "compose.yaml"),
 		path.Join(scriptsPath, "docker-compose.yml"),
 	} {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
+			return resultPath(candidate)
 		}
 	}
 	return ""
+}
+
+func projectPathForHostFilesystem(projectPath string) (string, bool) {
+	if runtime.GOOS != "windows" {
+		return projectPath, false
+	}
+
+	normalized := strings.ReplaceAll(projectPath, "\\", "/")
+	if len(normalized) < 6 || !strings.EqualFold(normalized[:5], "/mnt/") ||
+		!((normalized[5] >= 'a' && normalized[5] <= 'z') || (normalized[5] >= 'A' && normalized[5] <= 'Z')) ||
+		(len(normalized) > 6 && normalized[6] != '/') {
+		return projectPath, false
+	}
+
+	windowsPath := strings.ToUpper(normalized[5:6]) + ":" + normalized[6:]
+	return filepath.FromSlash(windowsPath), true
 }
 
 func findDeploymentComposeFile(projectPath string) (string, error) {
@@ -715,6 +736,73 @@ func findDeploymentComposeFile(projectPath string) (string, error) {
 		return composeFile, nil
 	}
 	return "", fmt.Errorf("compose-файл не найден в корне проекта или в %s", GetScriptsPath())
+}
+
+func composeProjectName(projectPath string) string {
+	fallback := projectNameFromPath(projectPath)
+	composeFile := findProjectComposeFile(projectPath)
+	if composeFile == "" {
+		return fallback
+	}
+	info, err := os.Stat(composeFile)
+	if err != nil {
+		return fallback
+	}
+	if cached, ok := getCachedComposeProjectName(projectPath, composeFile, info); ok {
+		return cached
+	}
+	data, err := os.ReadFile(composeFile)
+	if err != nil {
+		return fallback
+	}
+	var compose struct {
+		Name string `yaml:"name"`
+	}
+	projectName := fallback
+	if err := yaml.Unmarshal(data, &compose); err == nil {
+		if name := strings.TrimSpace(compose.Name); name != "" && !strings.Contains(name, "$") {
+			projectName = sanitizeProjectName(name)
+		}
+	}
+	cacheComposeProjectName(projectPath, composeFile, info, projectName)
+	return projectName
+}
+
+type composeProjectNameCacheEntry struct {
+	composeFile string
+	modTime     time.Time
+	size        int64
+	name        string
+}
+
+var composeProjectNames = struct {
+	sync.RWMutex
+	entries map[string]composeProjectNameCacheEntry
+}{entries: make(map[string]composeProjectNameCacheEntry)}
+
+func getCachedComposeProjectName(projectPath, composeFile string, info os.FileInfo) (string, bool) {
+	composeProjectNames.RLock()
+	entry, ok := composeProjectNames.entries[projectPath]
+	composeProjectNames.RUnlock()
+	if !ok || entry.composeFile != composeFile ||
+		!entry.modTime.Equal(info.ModTime()) || entry.size != info.Size() {
+		return "", false
+	}
+	return entry.name, true
+}
+
+func cacheComposeProjectName(projectPath, composeFile string, info os.FileInfo, name string) {
+	composeProjectNames.Lock()
+	if len(composeProjectNames.entries) >= 64 {
+		clear(composeProjectNames.entries)
+	}
+	composeProjectNames.entries[projectPath] = composeProjectNameCacheEntry{
+		composeFile: composeFile,
+		modTime:     info.ModTime(),
+		size:        info.Size(),
+		name:        name,
+	}
+	composeProjectNames.Unlock()
 }
 
 func renderTraefikCompose(acmeEmail string) (string, error) {
@@ -725,9 +813,14 @@ func renderTraefikCompose(acmeEmail string) (string, error) {
 
 	var rendered bytes.Buffer
 	if err := composeTemplate.Execute(&rendered, struct {
-		ACMEEmail string
-		Network   string
-	}{ACMEEmail: acmeEmail, Network: GetDeployNetwork()}); err != nil {
+		ACMEEmail   string
+		Network     string
+		ProjectName string
+	}{
+		ACMEEmail:   acmeEmail,
+		Network:     GetDeployNetwork(),
+		ProjectName: composeProjectName(GetProjectPath()),
+	}); err != nil {
 		return "", err
 	}
 	return rendered.String(), nil
@@ -738,57 +831,85 @@ func buildTraefikDynamicConfig(domain, backendPrefix string, backend, frontend, 
 	serviceFrontend := GetDeployServiceFrontend()
 
 	entryPoint := "web"
-	tls := ""
+	type tlsConfig struct {
+		CertResolver string `yaml:"certResolver"`
+	}
+	var tls *tlsConfig
 	if https {
 		entryPoint = "websecure"
-		tls = "\n    tls:\n      certResolver: letsencrypt"
+		tls = &tlsConfig{CertResolver: "letsencrypt"}
 	}
 
-	var middlewares []string
-	if backend && backendPrefix != "/" {
-		name := strings.TrimPrefix(backendPrefix, "/")
-		if name == "" {
-			name = "root"
-		}
-		middlewareName := "strip" + name
-		middlewares = append(middlewares, middlewareName)
+	type routerConfig struct {
+		Rule        string     `yaml:"rule"`
+		Service     string     `yaml:"service"`
+		EntryPoints []string   `yaml:"entryPoints"`
+		Priority    int        `yaml:"priority,omitempty"`
+		TLS         *tlsConfig `yaml:"tls,omitempty"`
 	}
+	type serverConfig struct {
+		URL string `yaml:"url"`
+	}
+	type loadBalancerConfig struct {
+		Servers []serverConfig `yaml:"servers"`
+	}
+	type serviceConfig struct {
+		LoadBalancer loadBalancerConfig `yaml:"loadBalancer"`
+	}
+	dynamicConfig := struct {
+		HTTP struct {
+			Routers  map[string]routerConfig  `yaml:"routers"`
+			Services map[string]serviceConfig `yaml:"services"`
+		} `yaml:"http"`
+	}{}
+	dynamicConfig.HTTP.Routers = make(map[string]routerConfig)
+	dynamicConfig.HTTP.Services = make(map[string]serviceConfig)
 
-	var routes []string
 	if backend {
-		route := fmt.Sprintf("  backend:\n    rule: Host(`%s`) && PathPrefix(`%s`)\n    service: backend\n    entryPoints:\n      - %s\n    priority: 100%s", domain, backendPrefix, entryPoint, tls)
-		if len(middlewares) > 0 {
-			route += "\n    middlewares:\n      - " + strings.Join(middlewares, "\n      - ")
+		router := routerConfig{
+			Rule:        fmt.Sprintf("Host(`%s`) && PathPrefix(`%s`)", domain, backendPrefix),
+			Service:     serviceBackend,
+			EntryPoints: []string{entryPoint},
+			Priority:    100,
 		}
-		routes = append(routes, route)
+		if tls != nil {
+			router.TLS = tls
+		}
+		dynamicConfig.HTTP.Routers["backend"] = router
+		dynamicConfig.HTTP.Services[serviceBackend] = serviceConfig{
+			LoadBalancer: loadBalancerConfig{
+				Servers: []serverConfig{{URL: fmt.Sprintf("http://%s:%d", serviceBackend, GetDeployServiceBackendPort())}},
+			},
+		}
 	}
 	if frontend {
-		routes = append(routes, fmt.Sprintf("  frontend:\n    rule: Host(`%s`)\n    service: frontend\n    entryPoints:\n      - %s%s", domain, entryPoint, tls))
+		router := routerConfig{
+			Rule:        fmt.Sprintf("Host(`%s`)", domain),
+			Service:     serviceFrontend,
+			EntryPoints: []string{entryPoint},
+		}
+		if tls != nil {
+			router.TLS = tls
+		}
+		dynamicConfig.HTTP.Routers["frontend"] = router
+		dynamicConfig.HTTP.Services[serviceFrontend] = serviceConfig{
+			LoadBalancer: loadBalancerConfig{
+				Servers: []serverConfig{{URL: fmt.Sprintf("http://%s:%d", serviceFrontend, GetDeployServiceFrontendPort())}},
+			},
+		}
 	}
 
-	backendPort := GetDeployServiceBackendPort()
-	frontendPort := GetDeployServiceFrontendPort()
-
-	var services []string
-	if backend {
-		services = append(services, fmt.Sprintf("  backend:\n    loadBalancer:\n      servers:\n        - url: http://%s:%d", serviceBackend, backendPort))
+	config, err := yaml.Marshal(dynamicConfig)
+	if err != nil {
+		return "", fmt.Errorf("не удалось сериализовать конфигурацию Traefik: %w", err)
 	}
-	if frontend {
-		services = append(services, fmt.Sprintf("  frontend:\n    loadBalancer:\n      servers:\n        - url: http://%s:%d", serviceFrontend, frontendPort))
-	}
-
-	var middlewareBlock string
-	if len(middlewares) > 0 {
-		middlewareBlock = fmt.Sprintf("  middlewares:\n    %s:\n      stripPrefix:\n        prefixes:\n          - \"%s\"\n", middlewares[0], backendPrefix)
-	}
-
-	return fmt.Sprintf("http:\n  routers:\n%s\n  services:\n%s%s", strings.Join(routes, "\n"), strings.Join(services, "\n"), middlewareBlock), nil
+	return string(config), nil
 }
 
 const traefikCompose = `services:
   traefik:
     image: traefik:v3.0
-    container_name: soul-dialogue-traefik
+    container_name: {{ .ProjectName }}-traefik
     user: "0:0"
     restart: unless-stopped
     command:
@@ -800,52 +921,24 @@ const traefikCompose = `services:
       - --log.level=INFO
       - --accesslog=true
       - --certificatesresolvers.letsencrypt.acme.email={{ .ACMEEmail }}
-      - --certificatesresolvers.letsencrypt.acme.storage=/etc/traefik/acme.json
+      - --certificatesresolvers.letsencrypt.acme.storage=/var/lib/traefik/acme/acme.json
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
-      - ./traefik/acme.json:/etc/traefik/acme.json
+      - acme-storage:/var/lib/traefik/acme
     networks:
       - {{ .Network }}
 networks:
   {{ .Network }}:
     external: true
     name: {{ .Network }}
+volumes:
+  acme-storage:
+    name: {{ .ProjectName }}-traefik-acme
 `
-
-func renderCloudflareConfig(domain, backendPrefix string, backend, frontend bool) (string, error) {
-	configTemplate, err := template.New("cloudflare-config").Parse(cloudflareConfigTemplate)
-	if err != nil {
-		return "", err
-	}
-
-	var rendered bytes.Buffer
-	if err := configTemplate.Execute(&rendered, struct {
-		Domain          string
-		BackendPrefix   string
-		Backend         bool
-		Frontend        bool
-		BackendService  string
-		FrontendService string
-		BackendPort     int
-		FrontendPort    int
-	}{
-		Domain:          domain,
-		BackendPrefix:   backendPrefix,
-		Backend:         backend,
-		Frontend:        frontend,
-		BackendService:  GetDeployServiceBackend(),
-		FrontendService: GetDeployServiceFrontend(),
-		BackendPort:     GetDeployServiceBackendPort(),
-		FrontendPort:    GetDeployServiceFrontendPort(),
-	}); err != nil {
-		return "", err
-	}
-	return rendered.String(), nil
-}
 
 func renderCloudflareCompose() (string, error) {
 	composeTemplate, err := template.New("cloudflare-compose").Parse(cloudflareComposeTemplate)
@@ -855,8 +948,12 @@ func renderCloudflareCompose() (string, error) {
 
 	var rendered bytes.Buffer
 	if err := composeTemplate.Execute(&rendered, struct {
-		Network string
-	}{Network: GetDeployNetwork()}); err != nil {
+		Network     string
+		ProjectName string
+	}{
+		Network:     GetDeployNetwork(),
+		ProjectName: composeProjectName(GetProjectPath()),
+	}); err != nil {
 		return "", err
 	}
 	return rendered.String(), nil
@@ -866,10 +963,14 @@ func DomainProxyLogs(ctx context.Context) (string, error) {
 	proxy := GetDeploymentProxy()
 	switch proxy {
 	case "cloudflare":
-		return RunWSLWithCancel(ctx, "nerdctl logs --tail 200 soul-dialogue-cloudflared")
+		return RunWSLWithCancel(ctx, "nerdctl logs --tail 200 "+shellQuote(deploymentProxyContainerName("cloudflared")))
 	default:
-		return RunWSLWithCancel(ctx, "nerdctl logs --tail 200 soul-dialogue-traefik")
+		return RunWSLWithCancel(ctx, "nerdctl logs --tail 200 "+shellQuote(deploymentProxyContainerName("traefik")))
 	}
+}
+
+func deploymentProxyContainerName(proxy string) string {
+	return composeProjectName(GetProjectPath()) + "-" + proxy
 }
 
 func RollbackDomain(ctx context.Context) (string, error) {
@@ -884,51 +985,32 @@ func RollbackDomain(ctx context.Context) (string, error) {
 		composePath := filepath.Join(projectPath, ".containerd-data", "cloudflare-compose.yaml")
 		return RunWSLWithCancel(ctx, fmt.Sprintf(
 			"nerdctl compose --project-directory %s -f %s down",
-			strconv.Quote(ToWSLPath(proxyComposeProjectDir(projectPath))),
+			shellQuote(ToWSLPath(proxyComposeProjectDir(projectPath))),
 			shellQuote(ToWSLPath(composePath)),
 		))
 	default:
 		composePath := filepath.Join(projectPath, ".containerd-data", "traefik-compose.yaml")
 		return RunWSLWithCancel(ctx, fmt.Sprintf(
 			"nerdctl compose --project-directory %s -f %s down",
-			strconv.Quote(ToWSLPath(proxyComposeProjectDir(projectPath))),
+			shellQuote(ToWSLPath(proxyComposeProjectDir(projectPath))),
 			shellQuote(ToWSLPath(composePath)),
 		))
 	}
 }
 
-const cloudflareConfigTemplate = `{
-  "ingress": [
-    {{ if .Backend }}{
-      "hostname": "{{ .Domain }}",
-      "path": "{{ .BackendPrefix }}*",
-      "service": "http://{{ .BackendService }}:{{ .BackendPort }}"
-    },{{ end }}
-		{{ if .Frontend }}{
-			"hostname": "{{ .Domain }}",
-			"service": "http://{{ .FrontendService }}:{{ .FrontendPort }}"
-		},{{ end }}
-    {
-      "service": "http_status:404"
-    }
-  ]
-}`
-
 const cloudflareComposeTemplate = `services:
   cloudflared:
     image: cloudflare/cloudflared:latest
-    container_name: soul-dialogue-cloudflared
+    container_name: {{ .ProjectName }}-cloudflared
     restart: unless-stopped
     command:
       - tunnel
-      - --config
-      - /etc/cloudflare/config.json
-      - --credentials-file
-      - /etc/cloudflare/credentials.json
+      - --no-autoupdate
       - run
+      - --token-file
+      - /etc/cloudflared/tunnel-token
     volumes:
-      - ./cloudflare/config.json:/etc/cloudflare/config.json:ro
-      - ./cloudflare/credentials.json:/etc/cloudflare/credentials.json:ro
+      - ./cloudflare/tunnel-token:/etc/cloudflared/tunnel-token:ro
     networks:
       - {{ .Network }}
 networks:

@@ -73,15 +73,9 @@ rc-service containerd status
 
 The application installer also configures the standard Unix socket, creates the OpenRC `containerd-ui-grpc-proxy` service that forwards TCP port `50051` to that socket, and adds an OpenRC bootstrap command to `/etc/wsl.conf`. These are required for the Windows UI to reach the Containerd management API after WSL starts. Prefer **Install all components** in the Status tab to configure them automatically.
 
-## Install Cloudflare Tunnel
+## Cloudflare Tunnel
 
-If you plan to use Cloudflare Tunnel, install `cloudflared` using the official instructions:
-
-- https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
-
-Important: `cloudflared` must be available in the WSL `PATH`. If the binary is installed but not visible to the shell, the application cannot validate the token correctly and will stop deployment before starting the proxy.
-
-The complete token validation and setup flow is described in [deployment.md](deployment.md). Here, it is enough to install the binary and verify that it is available in `PATH`.
+No separate `cloudflared` installation is needed in WSL. Containerd UI runs the connector from the Cloudflare container image. Create the remotely-managed Tunnel and Public Hostname in Cloudflare Dashboard, then save its JWT in the Deployment tab as described in [deployment.md](deployment.md).
 
 ## Verify Ports
 
@@ -107,7 +101,6 @@ Windows
     ├── containerd
     ├── nerdctl
     ├── buildkitd
-    ├── cloudflared
     └── app project
 ```
 

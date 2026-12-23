@@ -94,7 +94,7 @@ func (om *OperationManager) RemoveOperation(id string) {
 	delete(om.operations, id)
 }
 
-func (om *OperationManager) StartOperation(id string, opType OperationType) string {
+func (om *OperationManager) StartOperation(id string, opType OperationType) (string, bool) {
 	op := &OperationProgress{
 		Type:     opType,
 		Status:   i18n.T("op.in_progress"),
@@ -102,12 +102,16 @@ func (om *OperationManager) StartOperation(id string, opType OperationType) stri
 		Finished: false,
 	}
 	om.mu.Lock()
+	if current, ok := om.operations[id]; ok && !current.Finished {
+		om.mu.Unlock()
+		return id, false
+	}
 	om.operations[id] = op
 	om.mu.Unlock()
 	if om.onUpdate != nil {
 		om.onUpdate()
 	}
-	return id
+	return id, true
 }
 
 func (om *OperationManager) UpdateOperation(id string, progress float32, status string) {
@@ -128,6 +132,10 @@ func (om *OperationManager) UpdateOperation(id string, progress float32, status 
 }
 
 func (om *OperationManager) FinishOperation(id string, success bool, errMsg string) {
+	om.FinishOperationWithStatus(id, success, errMsg, "")
+}
+
+func (om *OperationManager) FinishOperationWithStatus(id string, success bool, errMsg, errorStatus string) {
 	om.mu.Lock()
 	op, ok := om.operations[id]
 	if !ok {
@@ -141,7 +149,10 @@ func (om *OperationManager) FinishOperation(id string, success bool, errMsg stri
 	if success {
 		updated.Status = i18n.T("op.done")
 	} else {
-		updated.Status = i18n.T("op.error", errMsg)
+		updated.Status = errorStatus
+		if updated.Status == "" {
+			updated.Status = i18n.T("op.error", errMsg)
+		}
 		updated.Error = fmt.Errorf("%s", errMsg)
 	}
 	om.operations[id] = &updated
@@ -268,6 +279,10 @@ func (pbc *ProgressBarComponent) Update(progress *OperationProgress) {
 		if pbc.onUpdate != nil {
 			pbc.onUpdate()
 		}
+		return
+	}
+	if progress.Finished && progress.Type == OpBuild && progress.Error != nil {
+		pbc.Hide()
 		return
 	}
 	if progress.Finished {

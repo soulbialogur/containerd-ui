@@ -60,26 +60,42 @@ func BuildDeployTab(win fyne.Window) fyne.CanvasObject {
 	cfPrefixHint.TextStyle = fyne.TextStyle{Italic: true}
 	cfPrefixHint.Wrapping = fyne.TextWrapWord
 	cfPrefixHint.Hide()
+	updateCloudflareRouteHint := func(domain string) {
+		cfPrefixHint.SetText(i18n.T(
+			"deploy.cf_prefix_hint",
+			strings.TrimSpace(domain),
+			wsl.GetDeployServiceFrontend(),
+			wsl.GetDeployServiceFrontendPort(),
+		))
+	}
+	updateCloudflareRouteHint(domainEntry.Text)
+	domainEntry.OnChanged = updateCloudflareRouteHint
 
 	cfTokenHint := widget.NewLabel(i18n.T("deploy.cf_token_hint"))
 	cfTokenHint.TextStyle = fyne.TextStyle{Italic: true}
 	cfTokenHint.Wrapping = fyne.TextWrapWord
 
-	btnSaveToken := widget.NewButton(i18n.T("deploy.save_token"), func() {
-		projectPath := wsl.GetProjectPath()
-		if projectPath == "" {
-			status.SetText(i18n.T("deploy.path_not_set"))
-			return
-		}
+	var btnSaveToken *widget.Button
+	btnSaveToken = widget.NewButton(i18n.T("deploy.save_token"), func() {
 		token := strings.TrimSpace(tokenEntry.Text)
 		if token == "" {
 			status.SetText(i18n.T("deploy.insert_token"))
 			return
 		}
 
+		btnSaveToken.Disable()
 		go func() {
+			projectPath := wsl.GetProjectPath()
+			if projectPath == "" {
+				safeUI(func() {
+					status.SetText(i18n.T("deploy.path_not_set"))
+					btnSaveToken.Enable()
+				})
+				return
+			}
 			err := wsl.SaveCloudflareToken(projectPath, token)
 			safeUI(func() {
+				btnSaveToken.Enable()
 				if err != nil {
 					status.SetText(i18n.T("deploy.token_save_error", err.Error()))
 				} else {
@@ -227,7 +243,12 @@ func BuildDeployTab(win fyne.Window) fyne.CanvasObject {
 					if proxy == "cloudflare" {
 						status.SetText(i18n.T("deploy.deploy_success_cf", domain))
 						appendLog(i18n.T("deploy.tunnel_configured"))
-						appendLog(i18n.T("deploy.cloudflared_needed"))
+						appendLog(i18n.T(
+							"deploy.cf_route_setup",
+							domain,
+							wsl.GetDeployServiceFrontend(),
+							wsl.GetDeployServiceFrontendPort(),
+						))
 					} else {
 						status.SetText(i18n.T("deploy.deploy_success", domain))
 						appendLog(i18n.T("deploy.ssl_auto"))
@@ -315,5 +336,6 @@ func BuildDeployTab(win fyne.Window) fyne.CanvasObject {
 		container.NewPadded(wrapRoundedCard(cardLogs)),
 	)
 
+	registerPassiveTabNamed(i18n.T("tabs.deploy"), nil, nil)
 	return container.NewVScroll(content)
 }

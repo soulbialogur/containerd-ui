@@ -42,6 +42,8 @@ type tabActive struct {
 	ticker             *time.Ticker
 	done               chan struct{}
 	onTick             func()
+	onActivate         func()
+	onDeactivate       func()
 }
 
 func newTabActive(initialActive bool, period time.Duration, onTick func()) *tabActive {
@@ -59,7 +61,7 @@ func newTabActive(initialActive bool, period time.Duration, onTick func()) *tabA
 }
 
 func (ta *tabActive) startTicker(period time.Duration) {
-	if ta.ticker != nil || !ta.active || !ta.autoRefreshEnabled || economyMode.Load() {
+	if ta.ticker != nil || ta.onTick == nil || period <= 0 || !ta.active || !ta.autoRefreshEnabled || economyMode.Load() {
 		return
 	}
 	if ta.done == nil {
@@ -129,18 +131,31 @@ func RegisterEconomyModeListener(listener func(bool)) func() {
 	return func() {
 		once.Do(func() {
 			economyModeListenersMu.Lock()
-			for index, registered := range economyModeListeners {
-				if registered.id != id {
-					continue
-				}
-				copy(economyModeListeners[index:], economyModeListeners[index+1:])
-				economyModeListeners[len(economyModeListeners)-1] = economyModeListener{}
-				economyModeListeners = economyModeListeners[:len(economyModeListeners)-1]
-				break
-			}
+			economyModeListeners = removeEconomyModeListener(economyModeListeners, id)
 			economyModeListenersMu.Unlock()
 		})
 	}
+}
+
+func removeEconomyModeListener(listeners []economyModeListener, id uint64) []economyModeListener {
+	for index, registered := range listeners {
+		if registered.id != id {
+			continue
+		}
+		copy(listeners[index:], listeners[index+1:])
+		listeners[len(listeners)-1] = economyModeListener{}
+		listeners = listeners[:len(listeners)-1]
+		if len(listeners) == 0 {
+			return nil
+		}
+		if cap(listeners) > max(16, len(listeners)*2) {
+			compacted := make([]economyModeListener, len(listeners))
+			copy(compacted, listeners)
+			return compacted
+		}
+		return listeners
+	}
+	return listeners
 }
 
 func (ta *tabActive) stopTicker() {
@@ -156,8 +171,8 @@ func (ta *tabActive) stopTicker() {
 
 func (ta *tabActive) SetActive(active bool) {
 	ta.mu.Lock()
-	defer ta.mu.Unlock()
 	if active == ta.active {
+		ta.mu.Unlock()
 		return
 	}
 	if active {
@@ -166,6 +181,14 @@ func (ta *tabActive) SetActive(active bool) {
 	} else {
 		ta.active = false
 		ta.stopTicker()
+	}
+	callback := ta.onDeactivate
+	if active {
+		callback = ta.onActivate
+	}
+	ta.mu.Unlock()
+	if callback != nil {
+		callback()
 	}
 }
 
@@ -191,15 +214,21 @@ func (ta *tabActive) IsActive() bool {
 
 func (ta *tabActive) Stop() {
 	ta.mu.Lock()
-	defer ta.mu.Unlock()
+	wasActive := ta.active
 	ta.active = false
 	ta.stopTicker()
+	onDeactivate := ta.onDeactivate
+	ta.mu.Unlock()
+	if wasActive && onDeactivate != nil {
+		onDeactivate()
+	}
 }
 
 var (
-	allTabsMu  sync.Mutex
-	allTabs    []*tabActive
-	tabsByName map[string]*tabActive
+	allTabsMu     sync.Mutex
+	allTabs       []*tabActive
+	tabsByName    map[string]*tabActive
+	activeTabName string
 )
 
 func init() {
@@ -214,9 +243,35 @@ func registerTab(ta *tabActive) {
 
 func registerTabNamed(name string, ta *tabActive) {
 	allTabsMu.Lock()
-	defer allTabsMu.Unlock()
-	allTabs = append(allTabs, ta)
+	oldTab := tabsByName[name]
+	replaced := false
+	for index, registered := range allTabs {
+		if registered == oldTab && oldTab != nil {
+			allTabs[index] = ta
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		allTabs = append(allTabs, ta)
+	}
 	tabsByName[name] = ta
+	activate := activeTabName == name
+	allTabsMu.Unlock()
+	if oldTab != nil {
+		oldTab.SetActive(false)
+	}
+	if activate {
+		ta.SetActive(true)
+	}
+}
+
+func registerPassiveTabNamed(name string, onActivate, onDeactivate func()) *tabActive {
+	tab := newTabActive(false, 0, nil)
+	tab.onActivate = onActivate
+	tab.onDeactivate = onDeactivate
+	registerTabNamed(name, tab)
+	return tab
 }
 
 func getTabByName(name string) *tabActive {
@@ -227,6 +282,7 @@ func getTabByName(name string) *tabActive {
 
 func DeactivateAllTabs() {
 	allTabsMu.Lock()
+	activeTabName = ""
 	defer allTabsMu.Unlock()
 	for _, ta := range allTabs {
 		ta.SetActive(false)
@@ -243,7 +299,11 @@ func ActivateTabByIndex(idx int) {
 
 func ActivateTabByName(name string) {
 	allTabsMu.Lock()
+	activeTabName = name
 	defer allTabsMu.Unlock()
+	for _, ta := range allTabs {
+		ta.SetActive(false)
+	}
 	if ta, ok := tabsByName[name]; ok {
 		ta.SetActive(true)
 	}
@@ -257,9 +317,14 @@ func StopAllTabs() {
 	}
 	allTabs = nil
 	tabsByName = make(map[string]*tabActive)
+	activeTabName = ""
 }
 
-func Shutdown() {
+func Shutdown(shutdownWSL bool) error {
 	StopAllTabs()
 	wsl.Shutdown()
+	if shutdownWSL {
+		return wsl.ShutdownWSL()
+	}
+	return nil
 }

@@ -55,6 +55,14 @@ nerdctl images -q | xargs -r nerdctl rmi
 
 > Important: removing an image that is used by a container may fail. Stop the container or remove its instance first.
 
+### Update an Image from the Images Tab
+
+Select a tagged image and choose **Update Image** to update that image without changing the Compose stack. Images configured with a `build` section in the active Compose file are rebuilt for their matching service only; other images are pulled from their repository. Containers are not stopped or recreated, so existing containers continue running with the image they were created from.
+
+### Update a Container from the Containers Tab
+
+Select one container and choose **Update Container** to update its image and recreate its matching Compose service. The action is available only when the container belongs to the active Compose project and its image matches exactly one service in the active Compose file. Containers that cannot be matched to a single Compose service cannot be updated this way.
+
 ### Tagging Policy
 
 For local development, tags like these are convenient:

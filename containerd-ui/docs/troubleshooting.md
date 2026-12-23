@@ -78,6 +78,39 @@ WSL and distribution checks are collected in [diagnostics.md](diagnostics.md). I
 
 The complete set of checks for `containerd`, `nerdctl`, services, and the environment is in [diagnostics.md](diagnostics.md). After the basic checks, review the status and logs of the affected service.
 
+## Compose Fails to Create a Container Because Its Name Is Already Used
+
+An operation labeled **Build** can also start the Compose project after building its images. If image preparation succeeds but the operation then fails with an error similar to:
+
+```text
+name-store error
+name "ai-chatbot-admin-panel-1" is already used by ID "<container-id>"
+```
+
+the failure is at container creation, not image compilation. Compose derives names from the project and service names, so the same project in the same containerd namespace uses the same container names on every run. A stale nerdctl name-store entry can block creation even when `nerdctl ps -a` does not show a container with that name.
+
+Check the namespace and container before changing runtime metadata:
+
+```sh
+nerdctl --namespace=default ps -a
+nerdctl --namespace=default inspect <container-id-from-error>
+```
+
+If the container exists, do not remove its name-store entry; inspect or remove the actual container using the normal nerdctl/Containerd UI workflow. Containerd UI checks for matching stale name-store entries after a container removal and deletes only entries that point to the removed container ID. If this error persists, or the container was never created and therefore cannot be removed from the UI, `inspect` reports that the ID does not exist, and `ps -a` does not list the conflicting name, check the exact name-store entry. The runtime directory below may differ; use the path from the installed nerdctl version and verify the ID from the error before removing anything:
+
+```sh
+entry=/var/lib/nerdctl/<runtime-hash>/names/default/<container-name-from-error>
+cat "$entry"
+```
+
+Only when the entry contains exactly the ID from the error, and both checks above confirm the container is absent, manually remove that single stale entry:
+
+```sh
+rm -- "$entry"
+```
+
+Do not delete the whole `names` directory, runtime directory, or containerd data. If a stack operation may still be running in another Containerd UI process, wait for it to finish before checking or removing the entry. The UI serializes Compose starts for the same project and namespace to prevent concurrent creation attempts, but that does not automatically clean up stale metadata left by an earlier failed operation.
+
 ## BuildKit Will Not Start
 
 First verify the installation using [installation.md](installation.md). For startup and diagnostic commands, see [diagnostics.md](diagnostics.md), which also includes manual startup options and service checks.
@@ -105,13 +138,12 @@ The port-checking logic and Windows/WSL conflict details are described in [deplo
 
 ## Cloudflare token invalid
 
-Token and credential-file validation is described in [deployment.md](deployment.md), including the Cloudflare Dashboard steps and this command:
+JWT format validation and remote Tunnel setup are described in [deployment.md](deployment.md). If the connector does not connect:
 
-```bash
-cloudflared tunnel list --credentials-file /path/to/credentials.json
-```
-
-If the command fails, refresh the token in the Cloudflare Dashboard and save it in the application again. Also verify that `cloudflared` is installed and available in `PATH`.
+- check the `cloudflared` container logs from the Deployment tab;
+- confirm the saved JWT belongs to the selected remotely-managed tunnel and has not been rotated;
+- verify the tunnel is online in Cloudflare Dashboard;
+- verify the Public Hostname points to the configured frontend service and port and its DNS record resolves.
 
 ## Project External Network Error
 
@@ -199,8 +231,7 @@ For the complete deployment checklist, see [deployment.md](deployment.md) and [d
 Token and credential validation is described in [deployment.md](deployment.md). Basic CLI checks:
 
 ```bash
-cloudflared --version
-cloudflared tunnel list --credentials-file /path/to/credentials.json
+nerdctl ps
 ```
 
 ## The Compose Network Check Fails

@@ -18,6 +18,21 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 )
 
+const (
+	CloseWSLModeShutdown = "shutdown"
+	CloseWSLModeKeep     = "keep"
+	CloseWSLModeAsk      = "ask"
+)
+
+func NormalizeCloseWSLMode(mode string) string {
+	switch mode {
+	case CloseWSLModeShutdown, CloseWSLModeKeep, CloseWSLModeAsk:
+		return mode
+	default:
+		return CloseWSLModeAsk
+	}
+}
+
 // ConfigPath возвращает путь к config.json рядом с exe.
 // Старый путь в %APPDATA% сохраняется для уже установленных экземпляров.
 func ConfigPath() string {
@@ -82,6 +97,7 @@ type AppConfig struct {
 	VolumesCacheTTL               int           `json:"volumes_cache_ttl"`
 	AutoRefreshInterval           int           `json:"auto_refresh_interval"`
 	EconomyMode                   bool          `json:"economy_mode"`
+	CloseWSLMode                  string        `json:"close_wsl_mode"`
 	SquashLayers                  bool          `json:"squash_layers"`
 	Compression                   string        `json:"compression"`
 	CompressionLevel              int           `json:"compression_level"`
@@ -127,8 +143,8 @@ func DefaultConfig() *AppConfig {
 		PrivilegeCmd:                  "",
 		CdPort:                        50051,
 		CdNamespace:                   "default",
-		ScriptsPath:                   "scripts/containerd",
-		DBVolumeName:                  "soul-dialogue-postgres-data",
+		ScriptsPath:                   "",
+		DBVolumeName:                  "",
 		ContainerdService:             "containerd",
 		NerdctlPath:                   "",
 		LogTail:                       100,
@@ -138,6 +154,7 @@ func DefaultConfig() *AppConfig {
 		VolumesCacheTTL:               5,
 		AutoRefreshInterval:           3,
 		EconomyMode:                   false,
+		CloseWSLMode:                  CloseWSLModeAsk,
 		SquashLayers:                  false,
 		Compression:                   "zstd",
 		CompressionLevel:              6,
@@ -150,7 +167,7 @@ func DefaultConfig() *AppConfig {
 		BuildkitCacheTTL:              24,
 		BuildkitMaxSize:               "5g",
 		DeploymentProxy:               "traefik",
-		DeployNetwork:                 "soul-dialogue",
+		DeployNetwork:                 "",
 		DeployEmail:                   "",
 		DeployServiceBackend:          "backend",
 		DeployServiceFrontend:         "frontend",
@@ -184,7 +201,7 @@ func wslExecutable() string {
 // wsl.exe -l -q может отдавать UTF-16LE, поэтому перед разбором
 // очищаем нулевые байты и BOM.
 func DetectWslDistros() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(AppContext(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, WslExecutable(), "-l", "-q")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -313,8 +330,14 @@ func LoadConfig() (*AppConfig, error) {
 	if config.CdNamespace == "" {
 		config.CdNamespace = DefaultConfig().CdNamespace
 	}
+	if config.ScriptsPath == "scripts/containerd" {
+		config.ScriptsPath = ""
+	}
 	if config.ScriptsPath == "" {
 		config.ScriptsPath = DefaultConfig().ScriptsPath
+	}
+	if config.DBVolumeName == "soul-dialogue-postgres-data" {
+		config.DBVolumeName = ""
 	}
 	if config.DBVolumeName == "" {
 		config.DBVolumeName = DefaultConfig().DBVolumeName
@@ -331,12 +354,16 @@ func LoadConfig() (*AppConfig, error) {
 	if config.ContainerOperationConcurrency <= 0 {
 		config.ContainerOperationConcurrency = DefaultConfig().ContainerOperationConcurrency
 	}
+	if config.DeployNetwork == "soul-dialogue" {
+		config.DeployNetwork = ""
+	}
 	if config.DeployNetwork == "" {
 		config.DeployNetwork = DefaultConfig().DeployNetwork
 	}
 	if config.Language != "en" {
 		config.Language = "ru"
 	}
+	config.CloseWSLMode = NormalizeCloseWSLMode(config.CloseWSLMode)
 	return config, nil
 }
 
@@ -708,8 +735,11 @@ func GetCdNamespace() string {
 
 func NormalizeScriptsPath(projectPath, scriptsPath string) string {
 	cleaned := strings.TrimSpace(scriptsPath)
-	if cleaned == "" {
-		cleaned = DefaultConfig().ScriptsPath
+	if cleaned == "" || cleaned == "." {
+		if projectPath != "" {
+			return strings.ReplaceAll(projectPath, "\\", "/")
+		}
+		return ""
 	}
 	cleaned = strings.ReplaceAll(cleaned, "\\", "/")
 	cleaned = path.Clean(cleaned)
@@ -812,12 +842,12 @@ func GetAutoRefreshInterval() int {
 
 // DetectProjectPath ищет docker-compose.yml в стандартных местах.
 func DetectProjectPath() string {
-	return DetectProjectPathContext(context.Background())
+	return DetectProjectPathContext(AppContext())
 }
 
 func DetectProjectPathContext(ctx context.Context) string {
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = AppContext()
 	}
 	if ctx.Err() != nil {
 		return ""
@@ -855,7 +885,7 @@ func DetectProjectPathContext(ctx context.Context) string {
 }
 
 func walkForCompose(root string, maxDepth int) string {
-	return walkForComposeContext(context.Background(), root, maxDepth)
+	return walkForComposeContext(AppContext(), root, maxDepth)
 }
 
 func walkForComposeContext(ctx context.Context, root string, maxDepth int) string {
@@ -1054,10 +1084,48 @@ func GetDeployNetwork() string {
 		if network != "" {
 			return network
 		}
-		return DefaultConfig().DeployNetwork
+		return defaultDeployNetwork()
 	}
 	configCache.RUnlock()
-	return DefaultConfig().DeployNetwork
+	return defaultDeployNetwork()
+}
+
+func defaultDeployNetwork() string {
+	return defaultDeployNetworkForProject(GetProjectPath())
+}
+
+func defaultDeployNetworkForProject(projectPath string) string {
+	projectPath = strings.TrimSpace(projectPath)
+	if projectPath == "" {
+		return ""
+	}
+	return composeProjectName(projectPath) + "_default"
+}
+
+func projectNameFromPath(projectPath string) string {
+	projectPath = strings.TrimRight(strings.TrimSpace(strings.ReplaceAll(projectPath, "\\", "/")), "/")
+	return sanitizeProjectName(path.Base(projectPath))
+}
+
+func sanitizeProjectName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	var result strings.Builder
+	lastSeparator := false
+	for _, char := range name {
+		valid := char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '_' || char == '-'
+		if valid {
+			result.WriteRune(char)
+			lastSeparator = false
+		} else if !lastSeparator {
+			result.WriteByte('-')
+			lastSeparator = true
+		}
+	}
+	cleaned := strings.Trim(result.String(), "-_")
+	if cleaned == "" {
+		return "project"
+	}
+	return cleaned
 }
 
 func SetDeploymentProxy(proxy string) error {

@@ -17,7 +17,7 @@ The current application release is stable for regular use with the supported env
 - [Environment Diagnostics](diagnostics.md) — all WSL, DNS, port, network, and tool checks.
 - [Project Requirements](project-requirements.md) — `compose.yaml`, the configurable network, services, and domain.
 - [Images and Application Updates](images-and-updates.md) — building, tagging, updating, hardware, and licensing.
-- [License](../../Others/LICENSE) — usage terms and additional project conditions.
+- [License](../Others/LICENSE) — usage terms and additional project conditions.
 
 ## Quick Navigation
 
@@ -31,9 +31,8 @@ To understand how the application works, start with [concepts.md](concepts.md). 
 - start and build projects with `nerdctl compose`;
 - display service logs and status;
 - clean the system by category: cache, dangling images, unused volumes, networks, untagged images, BuildKit cache, or perform a full cleanup;
-- show progress and cancel long-running operations, including builds and image updates;
+- show progress and cancel long-running operations, including builds;
 - run bulk container operations when nothing is selected: start, stop, or remove all matching containers;
-- update a container image without losing data;
 - clear logs for an individual container;
 - manage `buildkitd` from the UI by starting or stopping the daemon;
 - run pre-deployment checks for DNS, ports `80`/`443`, required tools, and environment availability;
@@ -116,10 +115,6 @@ The Status tab shows the state of the key components. The icons mean:
 
 The tab also includes **Start Buildkitd** and **Stop Buildkitd** buttons for manual BuildKit control. You can disable automatic status refresh with the checkbox to reduce system load.
 
-## Database Tab
-
-The Database tab shows the size and files in the PostgreSQL volume. The volume name comes from the application configuration, so you can quickly verify that the database is working and data is being persisted.
-
 ## System Cleanup
 
 The Cleanup tab provides six operations:
@@ -132,6 +127,8 @@ The Cleanup tab provides six operations:
 6. **Full cleanup** — runs all of the operations above in sequence.
 
 All operations run asynchronously, and their results appear in the UI output area while they run and after they finish.
+
+Removing a container from the Containers tab also removes its associated anonymous volumes. Named volumes, such as project database volumes, are preserved and should be managed separately in the Volumes tab or with the eligible **Unused volumes** cleanup.
 
 ## Interface Language
 

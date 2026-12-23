@@ -5,11 +5,23 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func TestParseWindowsWslVersion(t *testing.T) {
 	if got := parseWindowsWslVersion("WSL version: 2.6.3.0\nKernel version: 6.6.87.2"); got != "v2.6.3" {
 		t.Fatalf("parseWindowsWslVersion() = %q, want v2.6.3", got)
+	}
+}
+
+func TestParseWindowsWslVersionDecodesUTF16LEOutput(t *testing.T) {
+	units := utf16.Encode([]rune("\ufeffWSL version: 2.6.3.0\r\nKernel version: 6.6.87.2"))
+	raw := []byte{0xff, 0xfe}
+	for _, unit := range units {
+		raw = append(raw, byte(unit), byte(unit>>8))
+	}
+	if got := parseWindowsWslVersion(wsl.DecodeWSLOutput(raw)); got != "v2.6.3" {
+		t.Fatalf("parseWindowsWslVersion(UTF-16LE) = %q, want v2.6.3", got)
 	}
 }
 
@@ -36,18 +48,40 @@ func TestStatusSnapshotScriptCombinesStatusVersionsAndMetrics(t *testing.T) {
 	script := statusSnapshotScript("containerd")
 	for _, expected := range []string{
 		"CONTAINERD:OK",
+		"/run/buildkit-default/buildkitd.sock",
+		"BUILDKIT:OK",
 		"CONTAINERD_VERSION=",
 		"BUILDKIT_VERSION=",
 		"NERDCTL_VERSION=",
+		"all_container_ids=$(nerdctl ps -a --format '{{.ID}}' 2>/dev/null)",
 		"CONTAINERS_TOTAL;",
 		"CONTAINERS_RUNNING;",
 		"IMAGES;",
 		"VOLUMES;",
+		`xargs nerdctl inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}`,
+		"sort -u | wc -l",
 		"NETWORKS;",
 	} {
 		if !strings.Contains(script, expected) {
 			t.Errorf("status snapshot script is missing %q", expected)
 		}
+	}
+	if count := strings.Count(script, "nerdctl ps -a --format '{{.ID}}'"); count != 1 {
+		t.Errorf("all-container list command count = %d, want 1", count)
+	}
+	if strings.Contains(script, "for id in") {
+		t.Error("status snapshot script still inspects containers one at a time")
+	}
+}
+
+func TestRefreshStatusTabInvokesRegisteredCallback(t *testing.T) {
+	calls := 0
+	registerStatusRefreshCallback(func() { calls++ })
+	t.Cleanup(func() { registerStatusRefreshCallback(nil) })
+
+	refreshStatusTab()
+	if calls != 1 {
+		t.Fatalf("status refresh callback calls = %d, want 1", calls)
 	}
 }
 
@@ -133,6 +167,66 @@ func TestEconomyModeListenerReturnsUnsubscribe(t *testing.T) {
 	SetEconomyMode(previous)
 	if calls != 1 {
 		t.Fatalf("listener called after unsubscribe: %d total calls", calls)
+	}
+}
+
+func TestPassiveTabRegistrationTracksActivationAndDeactivation(t *testing.T) {
+	const name = "test.passive.lifecycle"
+	allTabsMu.Lock()
+	previousActiveTabName := activeTabName
+	activeTabName = name
+	allTabsMu.Unlock()
+
+	activated := 0
+	deactivated := 0
+	tab := registerPassiveTabNamed(name, func() { activated++ }, func() { deactivated++ })
+	defer func() {
+		allTabsMu.Lock()
+		for index, registered := range allTabs {
+			if registered == tab {
+				allTabs = append(allTabs[:index], allTabs[index+1:]...)
+				break
+			}
+		}
+		delete(tabsByName, name)
+		activeTabName = previousActiveTabName
+		allTabsMu.Unlock()
+	}()
+
+	if !tab.IsActive() || activated != 1 {
+		t.Fatalf("late registration was not activated: active=%t activation calls=%d", tab.IsActive(), activated)
+	}
+	tab.SetActive(false)
+	if tab.IsActive() || deactivated != 1 {
+		t.Fatalf("tab deactivation callback count = %d, active=%t; want 1 and false", deactivated, tab.IsActive())
+	}
+}
+
+func TestRemoveEconomyModeListenerReleasesExcessCapacity(t *testing.T) {
+	listeners := make([]economyModeListener, 20, 64)
+	for index := range listeners {
+		listeners[index] = economyModeListener{id: uint64(index + 1)}
+	}
+
+	listeners = removeEconomyModeListener(listeners, 10)
+	if len(listeners) != 19 {
+		t.Fatalf("listener count = %d, want 19", len(listeners))
+	}
+	if cap(listeners) != len(listeners) {
+		t.Fatalf("listener capacity = %d, want compacted capacity %d", cap(listeners), len(listeners))
+	}
+	for index, listener := range listeners {
+		wantID := uint64(index + 1)
+		if wantID >= 10 {
+			wantID++
+		}
+		if listener.id != wantID {
+			t.Fatalf("listener at index %d has ID %d, want %d", index, listener.id, wantID)
+		}
+	}
+
+	if listeners := removeEconomyModeListener([]economyModeListener{{id: 1}}, 1); listeners != nil {
+		t.Fatalf("removing last listener returned non-nil slice: %#v", listeners)
 	}
 }
 

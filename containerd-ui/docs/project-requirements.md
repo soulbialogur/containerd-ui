@@ -21,8 +21,8 @@ The project root is the directory containing the Compose file, not an individual
 ## 2. External Network for the Proxy and Services
 
 The application uses the external network name from the `deploy_network` setting in `config.json`.
-For compatibility, the default is `soul-dialogue`, but you can change it for another project from the
-Settings tab or directly in the configuration:
+If it is empty, the application derives the default from the Compose project name and appends `_default`.
+You can override it from the Settings tab or directly in the configuration:
 
 ```json
 {
@@ -70,7 +70,7 @@ These values are compared with the settings in `config.json`.
 
 ## 4. DNS and Domain
 
-For domain publishing, DNS must point to the target server, and the domain must be configured correctly for the selected proxy mode.
+For domain publishing, DNS must be configured for the selected proxy mode. With Cloudflare Tunnel, create the Public Hostname in Cloudflare and let its DNS record point to the Tunnel; it should not point directly to the server.
 
 ## 5. When to Use This Document
 

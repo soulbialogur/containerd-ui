@@ -34,17 +34,17 @@ type CacheMetrics struct {
 }
 
 type CacheManager struct {
-	mu                  sync.RWMutex
-	events              []CacheEvent
-	maxEvents           int
-	metrics             map[string]*CacheMetrics
-	subscribers         []cacheSubscriber
-	nextSubscriberID    uint64
+	mu               sync.RWMutex
+	events           []CacheEvent
+	maxEvents        int
+	metrics          map[string]*CacheMetrics
+	subscribers      []cacheSubscriber
+	nextSubscriberID uint64
 }
 
 var GlobalCacheManager = &CacheManager{
-	maxEvents:   100,
-	metrics:     make(map[string]*CacheMetrics),
+	maxEvents: 100,
+	metrics:   make(map[string]*CacheMetrics),
 }
 
 func (cm *CacheManager) GetMetrics(cacheName string) *CacheMetrics {
@@ -53,9 +53,16 @@ func (cm *CacheManager) GetMetrics(cacheName string) *CacheMetrics {
 	cm.mu.RUnlock()
 
 	if !ok {
-		metrics = &CacheMetrics{}
 		cm.mu.Lock()
-		cm.metrics[cacheName] = metrics
+		if existing, exists := cm.metrics[cacheName]; exists {
+			metrics = existing
+		} else {
+			metrics = &CacheMetrics{}
+			if cm.metrics == nil {
+				cm.metrics = make(map[string]*CacheMetrics)
+			}
+			cm.metrics[cacheName] = metrics
+		}
 		cm.mu.Unlock()
 	}
 

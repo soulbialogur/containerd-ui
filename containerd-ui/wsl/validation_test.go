@@ -3,11 +3,13 @@ package wsl
 import (
 	"containerd-ui/i18n"
 	"context"
-	"encoding/json"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +42,44 @@ func TestCacheManagerRecentEventsHandlesNegativeLimit(t *testing.T) {
 
 	if got := manager.GetSummary()["recentEvents"].([]CacheEvent); len(got) != 1 {
 		t.Fatalf("GetSummary() returned %d recent events, want 1", len(got))
+	}
+}
+
+func TestRetryContainerdSocketStartupRetriesOnlyMissingSocket(t *testing.T) {
+	transientErr := errors.New(`exit status 1: level=fatal msg="stat /run/containerd/containerd.sock: no such file or directory"`)
+	attempts := 0
+	output, err := retryContainerdSocketStartup(context.Background(), func() (string, error) {
+		attempts++
+		if attempts < 3 {
+			return "", transientErr
+		}
+		return "ready", nil
+	})
+	if err != nil || output != "ready" || attempts != 3 {
+		t.Fatalf("retryContainerdSocketStartup() = (%q, %v) after %d attempts, want (ready, nil) after 3 attempts", output, err, attempts)
+	}
+
+	permanentErr := errors.New("nerdctl: invalid argument")
+	attempts = 0
+	_, err = retryContainerdSocketStartup(context.Background(), func() (string, error) {
+		attempts++
+		return "", permanentErr
+	})
+	if !errors.Is(err, permanentErr) || attempts != 1 {
+		t.Fatalf("retryContainerdSocketStartup() retried a permanent error %d times, want once", attempts)
+	}
+}
+
+func TestRetryContainerdSocketStartupStopsOnContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	attempts := 0
+	_, err := retryContainerdSocketStartup(ctx, func() (string, error) {
+		attempts++
+		cancel()
+		return "", errors.New("stat /run/containerd/containerd.sock: no such file or directory")
+	})
+	if !errors.Is(err, context.Canceled) || attempts != 1 {
+		t.Fatalf("retryContainerdSocketStartup() = (%v) after %d attempts, want context cancellation after one attempt", err, attempts)
 	}
 }
 
@@ -106,13 +146,42 @@ func TestParseContainerStatsOutput(t *testing.T) {
 }
 
 func TestParseSystemResources(t *testing.T) {
-	output := "Mem: 8G 2G 6G 0B 0B 0B\n---CPU---\n4\n0.10 0.15 0.20 1/100 123\n---DISK---\n/dev/sda 100G 20G 80G 20% /"
+	output := "Mem: 8G 2G 6G 0B 0B 0B\n---CPU---\n4\ncpu 100 0 50 800 0 0 0 0 0 0\n0.10 0.15 0.20 1/100 123\n---DISK---\n/dev/sda 100G 20G 80G 20% /"
 	resources, err := parseSystemResources(output)
 	if err != nil {
 		t.Fatalf("parseSystemResources() error = %v", err)
 	}
 	if resources.RAMTotal != "8G" || resources.RAMUsed != "2G" || resources.CPUCores != "4" || resources.DiskFree != "80G" {
 		t.Fatalf("parseSystemResources() = %+v", resources)
+	}
+	if !resources.cpuCountersValid || resources.CPUPercentValid {
+		t.Fatalf("parseSystemResources() CPU sampling state = (%t, %t), want valid counters and no initial percentage", resources.cpuCountersValid, resources.CPUPercentValid)
+	}
+}
+
+func TestParseCPUCountersAndCalculateUsage(t *testing.T) {
+	previous, ok := parseCPUCounters("cpu 100 0 50 800 0 0 0 0 10 2")
+	if !ok {
+		t.Fatal("parseCPUCounters() rejected valid /proc/stat data")
+	}
+	current, ok := parseCPUCounters("cpu 110 0 55 830 5 0 0 0 12 3")
+	if !ok {
+		t.Fatal("parseCPUCounters() rejected valid /proc/stat data")
+	}
+
+	got, ok := cpuUsagePercent(previous, current)
+	if !ok {
+		t.Fatal("cpuUsagePercent() rejected increasing counters")
+	}
+	if got != 30 {
+		t.Fatalf("cpuUsagePercent() = %v, want 30", got)
+	}
+
+	if _, ok := cpuUsagePercent(current, current); ok {
+		t.Fatal("cpuUsagePercent() accepted counters without a time delta")
+	}
+	if _, ok := parseCPUCounters("cpu invalid 0 0 0"); ok {
+		t.Fatal("parseCPUCounters() accepted invalid counter data")
 	}
 }
 
@@ -249,6 +318,26 @@ func TestGetConfigReturnsIndependentSnapshot(t *testing.T) {
 	got := GetConfig()
 	if got.DeployNetwork != "original-network" || got.Projects[0].Name != "original" {
 		t.Fatalf("GetConfig() snapshot mutation leaked into cache: %+v", got)
+	}
+}
+
+func TestDefaultConfigDoesNotAssumeAProjectLayout(t *testing.T) {
+	config := DefaultConfig()
+	if config.ScriptsPath != "" || config.DBVolumeName != "" || config.DeployNetwork != "" {
+		t.Fatalf("DefaultConfig() should derive project resources instead of pinning project names: scripts=%q db-volume=%q network=%q",
+			config.ScriptsPath, config.DBVolumeName, config.DeployNetwork)
+	}
+}
+
+func TestDefaultDeployNetworkRequiresProjectPath(t *testing.T) {
+	if got := defaultDeployNetworkForProject(""); got != "" {
+		t.Fatalf("defaultDeployNetworkForProject(empty) = %q, want empty network", got)
+	}
+	if got := defaultDeployNetworkForProject("  "); got != "" {
+		t.Fatalf("defaultDeployNetworkForProject(whitespace) = %q, want empty network", got)
+	}
+	if got := defaultDeployNetworkForProject("C:\\projects\\demo-app"); got != "demo-app_default" {
+		t.Fatalf("defaultDeployNetworkForProject(project) = %q, want demo-app_default", got)
 	}
 }
 
@@ -612,6 +701,55 @@ func TestValidateACMEEmail(t *testing.T) {
 	}
 }
 
+func TestTraefikDynamicConfigPreservesBackendPrefixAndValidYAML(t *testing.T) {
+	setTestConfig(t, &AppConfig{
+		DeployServiceBackend:      "backend",
+		DeployServiceFrontend:     "frontend",
+		DeployServiceBackendPort:  8000,
+		DeployServiceFrontendPort: 80,
+	})
+
+	config, err := buildTraefikDynamicConfig("souldialogue.ru", "/api", true, true, true)
+	if err != nil {
+		t.Fatalf("buildTraefikDynamicConfig() unexpected error: %v", err)
+	}
+	var parsed struct {
+		HTTP struct {
+			Routers map[string]struct {
+				Rule        string   `yaml:"rule"`
+				Service     string   `yaml:"service"`
+				EntryPoints []string `yaml:"entryPoints"`
+				TLS         struct {
+					CertResolver string `yaml:"certResolver"`
+				} `yaml:"tls"`
+			} `yaml:"routers"`
+			Services map[string]struct {
+				LoadBalancer struct {
+					Servers []struct {
+						URL string `yaml:"url"`
+					} `yaml:"servers"`
+				} `yaml:"loadBalancer"`
+			} `yaml:"services"`
+		} `yaml:"http"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &parsed); err != nil {
+		t.Fatalf("Traefik config is invalid YAML: %v\n%s", err, config)
+	}
+	backendRouter := parsed.HTTP.Routers["backend"]
+	if backendRouter.Rule != "Host(`souldialogue.ru`) && PathPrefix(`/api`)" ||
+		backendRouter.Service != "backend" ||
+		!reflect.DeepEqual(backendRouter.EntryPoints, []string{"websecure"}) ||
+		backendRouter.TLS.CertResolver != "letsencrypt" {
+		t.Fatalf("unexpected backend router config: %+v", backendRouter)
+	}
+	if got := parsed.HTTP.Services["backend"].LoadBalancer.Servers[0].URL; got != "http://backend:8000" {
+		t.Fatalf("backend URL = %q, want http://backend:8000", got)
+	}
+	if got := parsed.HTTP.Services["frontend"].LoadBalancer.Servers[0].URL; got != "http://frontend:80" {
+		t.Fatalf("frontend URL = %q, want http://frontend:80", got)
+	}
+}
+
 func TestParseComposeServiceStatuses(t *testing.T) {
 	statusJSON := `[
 		{"Service":"backend","State":"running"},
@@ -632,6 +770,7 @@ func TestParseComposeServiceStatuses(t *testing.T) {
 }
 
 func TestValidateProjectComposeNetwork(t *testing.T) {
+	setTestConfig(t, &AppConfig{DeployNetwork: "soul-dialogue"})
 	valid := `services:
   backend:
     image: test
@@ -656,6 +795,7 @@ networks:
 }
 
 func TestValidateProjectComposeNetworkAcceptsEquivalentYAMLForms(t *testing.T) {
+	setTestConfig(t, &AppConfig{DeployNetwork: "soul-dialogue"})
 	tests := map[string]string{
 		"default external name and flow sequence": `services:
   backend:
@@ -686,6 +826,7 @@ networks:
 }
 
 func TestValidateProjectComposeNetworkRejectsCommentsAndMissingServiceAttachment(t *testing.T) {
+	setTestConfig(t, &AppConfig{DeployNetwork: "soul-dialogue"})
 	commentOnly := `services:
   backend:
     image: test
@@ -715,15 +856,20 @@ networks:
 }
 
 func TestRenderedComposeUsesRelativePathsFromComposeDirectory(t *testing.T) {
+	setTestConfig(t, &AppConfig{
+		ActiveProjectPath: "C:\\projects\\demo-app",
+		Projects:          []ProjectInfo{{Path: "C:\\projects\\demo-app"}},
+		DeployNetwork:     "demo-network",
+	})
 	traefik, err := renderTraefikCompose("admin@example.com")
 	if err != nil {
 		t.Fatalf("renderTraefikCompose() unexpected error: %v", err)
 	}
-	if strings.Contains(traefik, "./.containerd-data/traefik/") {
-		t.Fatalf("traefik compose should not use nested .containerd-data path, got:\n%s", traefik)
-	}
-	if !strings.Contains(traefik, "./traefik/dynamic.yml") || !strings.Contains(traefik, "./traefik/acme.json") {
-		t.Fatalf("traefik compose should mount files relative to .containerd-data dir, got:\n%s", traefik)
+	if !strings.Contains(traefik, "./traefik/dynamic.yml") ||
+		!strings.Contains(traefik, "acme-storage:/var/lib/traefik/acme") ||
+		!strings.Contains(traefik, "name: demo-app-traefik-acme") ||
+		strings.Contains(traefik, "acme-init:") {
+		t.Fatalf("Traefik compose should mount dynamic config from its directory and use a protected named ACME volume, got:\n%s", traefik)
 	}
 
 	cloudflare, err := renderCloudflareCompose()
@@ -733,8 +879,125 @@ func TestRenderedComposeUsesRelativePathsFromComposeDirectory(t *testing.T) {
 	if strings.Contains(cloudflare, "./.containerd-data/cloudflare/") {
 		t.Fatalf("cloudflare compose should not use nested .containerd-data path, got:\n%s", cloudflare)
 	}
-	if !strings.Contains(cloudflare, "./cloudflare/config.json") || !strings.Contains(cloudflare, "./cloudflare/credentials.json") {
-		t.Fatalf("cloudflare compose should mount files relative to .containerd-data dir, got:\n%s", cloudflare)
+	if !strings.Contains(cloudflare, "./cloudflare/tunnel-token:/etc/cloudflared/tunnel-token:ro") ||
+		!strings.Contains(cloudflare, "--token-file") ||
+		strings.Contains(cloudflare, "credentials.json") ||
+		strings.Contains(cloudflare, "config.json") {
+		t.Fatalf("cloudflare compose should mount and use the remote tunnel token file, got:\n%s", cloudflare)
+	}
+}
+
+func TestACMEStorageInitCommandRunsWithoutComposeTTY(t *testing.T) {
+	command := acmeStorageInitCommand("demo-app-traefik-acme")
+	for _, want := range []string{
+		"nerdctl run --rm --network none",
+		"--volume 'demo-app-traefik-acme:/data'",
+		"alpine:3.22",
+		"touch /data/acme.json && chmod 600 /data/acme.json",
+	} {
+		if !strings.Contains(command, want) {
+			t.Errorf("ACME init command does not contain %q: %s", want, command)
+		}
+	}
+	if strings.Contains(command, "compose run") {
+		t.Fatalf("ACME initialization must not use interactive Compose run: %s", command)
+	}
+}
+
+func TestDeploymentProxyNamesUseComposeProjectName(t *testing.T) {
+	setTestConfig(t, &AppConfig{
+		ActiveProjectPath: "C:\\projects\\demo-app",
+		Projects:          []ProjectInfo{{Path: "C:\\projects\\demo-app"}},
+		DeployNetwork:     "shared-network",
+	})
+	traefik, err := renderTraefikCompose("admin@example.com")
+	if err != nil {
+		t.Fatalf("renderTraefikCompose() unexpected error: %v", err)
+	}
+	cloudflare, err := renderCloudflareCompose()
+	if err != nil {
+		t.Fatalf("renderCloudflareCompose() unexpected error: %v", err)
+	}
+	for _, test := range []struct {
+		content string
+		name    string
+	}{
+		{content: traefik, name: "demo-app-traefik"},
+		{content: cloudflare, name: "demo-app-cloudflared"},
+	} {
+		if !strings.Contains(test.content, "container_name: "+test.name) ||
+			!strings.Contains(test.content, "name: shared-network") {
+			t.Errorf("generated proxy compose does not use the active project/network name %q:\n%s", test.name, test.content)
+		}
+	}
+	if got := deploymentProxyContainerName("traefik"); got != "demo-app-traefik" {
+		t.Fatalf("deploymentProxyContainerName() = %q, want demo-app-traefik", got)
+	}
+}
+
+func TestComposeProjectNameOverridesDirectoryName(t *testing.T) {
+	projectPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projectPath, "compose.yaml"), []byte("name: Custom_Stack\nservices: {}\n"), 0o644); err != nil {
+		t.Fatalf("write compose.yaml: %v", err)
+	}
+	setTestConfig(t, &AppConfig{
+		ActiveProjectPath: projectPath,
+		Projects:          []ProjectInfo{{Path: projectPath}},
+	})
+	if got := composeProjectName(projectPath); got != "custom_stack" {
+		t.Fatalf("composeProjectName() = %q, want custom_stack", got)
+	}
+	if got := GetDeployNetwork(); got != "custom_stack_default" {
+		t.Fatalf("GetDeployNetwork() = %q, want custom_stack_default", got)
+	}
+}
+
+func TestComposeProjectNameCacheInvalidatesWhenComposeFileChanges(t *testing.T) {
+	projectPath := t.TempDir()
+	composePath := filepath.Join(projectPath, "compose.yaml")
+	if err := os.WriteFile(composePath, []byte("name: first-stack\nservices: {}\n"), 0o644); err != nil {
+		t.Fatalf("write compose.yaml: %v", err)
+	}
+	t.Cleanup(func() {
+		composeProjectNames.Lock()
+		delete(composeProjectNames.entries, projectPath)
+		composeProjectNames.Unlock()
+	})
+
+	if got := composeProjectName(projectPath); got != "first-stack" {
+		t.Fatalf("initial composeProjectName() = %q, want first-stack", got)
+	}
+	foundComposePath := findProjectComposeFile(projectPath)
+	oldInfo, err := os.Stat(foundComposePath)
+	if err != nil {
+		t.Fatalf("stat initial compose.yaml: %v", err)
+	}
+	if cached, ok := getCachedComposeProjectName(projectPath, foundComposePath, oldInfo); !ok || cached != "first-stack" {
+		t.Fatalf("compose project name was not cached: (%q, %t)", cached, ok)
+	}
+
+	if err := os.WriteFile(composePath, []byte("name: second-stack\nservices: {}\n"), 0o644); err != nil {
+		t.Fatalf("rewrite compose.yaml: %v", err)
+	}
+	newTime := oldInfo.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(composePath, newTime, newTime); err != nil {
+		t.Fatalf("update compose.yaml mtime: %v", err)
+	}
+	newInfo, err := os.Stat(composePath)
+	if err != nil {
+		t.Fatalf("stat updated compose.yaml: %v", err)
+	}
+	if cached, ok := getCachedComposeProjectName(projectPath, foundComposePath, newInfo); ok {
+		t.Fatalf("cache returned stale compose project name %q after mtime change", cached)
+	}
+	if got := composeProjectName(projectPath); got != "second-stack" {
+		t.Fatalf("composeProjectName() after file change = %q, want second-stack", got)
+	}
+}
+
+func TestStatsCacheUsesCachedMetricsPointer(t *testing.T) {
+	if statsCacheMetrics != GlobalCacheManager.GetMetrics("stats") {
+		t.Fatal("stats cache should retain the shared metrics pointer")
 	}
 }
 
@@ -761,21 +1024,68 @@ func TestRenderedDeploymentComposeUsesSpacesForYAMLIndentation(t *testing.T) {
 	}
 }
 
-func TestCloudflareConfigOrdersBackendPathBeforeFrontendCatchAll(t *testing.T) {
-	config, err := renderCloudflareConfig("example.com", "/api", true, true)
+func TestValidateCloudflareTokenAcceptsJWTAndRejectsMalformedInput(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"aud":"test"}`))
+	signature := base64.RawURLEncoding.EncodeToString([]byte("signature"))
+	token := header + "." + payload + "." + signature
+	if err := validateCloudflareToken(token); err != nil {
+		t.Fatalf("validateCloudflareToken() rejected valid JWT structure: %v", err)
+	}
+
+	projectPath := t.TempDir()
+	if err := SaveCloudflareToken(projectPath, " "+token+" "); err != nil {
+		t.Fatalf("SaveCloudflareToken() unexpected error: %v", err)
+	}
+	if err := ValidateCloudflareToken(projectPath); err != nil {
+		t.Fatalf("ValidateCloudflareToken() rejected saved token: %v", err)
+	}
+	savedToken, err := os.ReadFile(filepath.Join(projectPath, ".containerd-data", "cloudflare", "tunnel-token"))
 	if err != nil {
-		t.Fatalf("renderCloudflareConfig() unexpected error: %v", err)
+		t.Fatalf("saved token could not be read: %v", err)
 	}
-	if !json.Valid([]byte(config)) {
-		t.Fatalf("renderCloudflareConfig() generated invalid JSON:\n%s", config)
+	if strings.TrimSpace(string(savedToken)) != token {
+		t.Fatal("saved token content does not match the validated JWT")
 	}
-	backendRoute := strings.Index(config, `"service": "http://backend:8000"`)
-	frontendRoute := strings.Index(config, `"service": "http://frontend:80"`)
-	if backendRoute < 0 || frontendRoute < 0 {
-		t.Fatalf("expected both backend and frontend ingress routes, got:\n%s", config)
+
+	for _, token := range []string{"", "not-a-jwt", "abc.def.ghi", header + "." + payload} {
+		if err := validateCloudflareToken(token); err == nil {
+			t.Errorf("validateCloudflareToken(%q) should reject malformed token", token)
+		}
 	}
-	if backendRoute > frontendRoute {
-		t.Fatalf("backend path route must precede frontend catch-all, got:\n%s", config)
+}
+
+func TestProjectComposeDeclaresServicesOnDefaultDeploymentNetwork(t *testing.T) {
+	setTestConfig(t, &AppConfig{DeployNetwork: "ai-chatbot_default"})
+	compose, err := os.ReadFile(filepath.Join("..", "..", "compose.yaml"))
+	if err != nil {
+		t.Fatalf("could not read project compose file: %v", err)
+	}
+	if err := validateProjectComposeNetworkFromText(string(compose), "backend", "frontend"); err != nil {
+		t.Fatalf("project services do not meet deployment network requirements: %v", err)
+	}
+}
+
+func TestComposeProjectDirectoryUsesProjectRootForApplicationCompose(t *testing.T) {
+	projectPath := filepath.Join("C:", "projects", "demo-app")
+	projectCompose := filepath.Join(projectPath, "compose.yaml")
+	proxyCompose := filepath.Join(proxyComposeProjectDir(projectPath), "traefik-compose.yaml")
+
+	tests := []struct {
+		name        string
+		composePath string
+		want        string
+	}{
+		{name: "application compose", composePath: projectCompose, want: projectPath},
+		{name: "generated proxy compose", composePath: proxyCompose, want: proxyComposeProjectDir(projectPath)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := composeProjectDirectory(projectPath, test.composePath)
+			if got != test.want {
+				t.Fatalf("composeProjectDirectory() = %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 
@@ -871,8 +1181,55 @@ func TestBuildkitStartScriptWaitsForReadiness(t *testing.T) {
 	if !strings.Contains(rootScript, `buildctl --addr unix:///run/buildkit/buildkitd.sock debug workers`) {
 		t.Fatalf("root launch script should wait for BuildKit readiness via the resolved binary")
 	}
-	if !strings.Contains(rootScript, "socket did not become ready within 20s") {
-		t.Fatalf("root launch script should report readiness timeout clearly")
+	if !strings.Contains(rootScript, "socket did not become ready within 60s") ||
+		!strings.Contains(rootScript, "for _i in $(seq 1 120)") {
+		t.Fatalf("root launch script should allow a longer readiness window and report it")
+	}
+}
+
+func TestBuildPhaseUsesOnlyReportedProgress(t *testing.T) {
+	ResetBuildProgress()
+	for _, output := range []string{
+		"Building an image",
+		"Downloading packages",
+		strings.Repeat("verbose output ", 1000),
+	} {
+		phase := DetermineBuildPhaseWithTime(output)
+		if phase.Progress != 0 {
+			t.Errorf("unstructured build output %q inferred unsupported progress: %+v", output[:min(len(output), 40)], phase)
+		}
+	}
+
+	phase := DetermineBuildPhaseWithTime("#1 [2/4] RUN compile")
+	if phase.Progress != 0.5 {
+		t.Fatalf("reported BuildKit step progress = %v, want 0.5", phase.Progress)
+	}
+}
+
+func TestBuildPhaseShowsResolvingStatusWithoutInventingProgress(t *testing.T) {
+	ResetBuildProgress()
+
+	phase := DetermineBuildPhaseWithTime("resolve image config for docker.io/library/alpine")
+	if phase.Icon != "📦" || phase.Title != i18n.T("build_phase.resolving_deps") {
+		t.Fatalf("resolving status = %+v, want localized resolving phase", phase)
+	}
+	if phase.Progress != 0 {
+		t.Fatalf("resolving without a counter changed progress to %v, want 0", phase.Progress)
+	}
+
+	phase = DetermineBuildPhaseWithTime("#1 [2/4] RUN compile\nresolve image config")
+	if phase.Progress != 0.5 || phase.Title != i18n.T("build_phase.resolving_deps") {
+		t.Fatalf("phase label should update without discarding reported progress: %+v", phase)
+	}
+}
+
+func TestRootWSLScriptPassesWholeScriptAsSingleShellArgument(t *testing.T) {
+	const script = "echo 'literal ; and spaces'\nexit 7"
+	args := rootWSLScriptArgs("Alpine", "sh", script)
+	if len(args) != 8 || args[0] != "-d" || args[1] != "Alpine" ||
+		args[2] != "-u" || args[3] != "root" || args[4] != "--exec" ||
+		args[5] != "sh" || args[6] != "-c" || args[7] != rootWSLSetupEnv()+"\n"+script {
+		t.Fatalf("rootWSLScriptArgs() did not preserve the shell script as one argument: %#v", args)
 	}
 }
 
@@ -907,6 +1264,10 @@ func TestBuildProjectImagesOneShotUsesRootShell(t *testing.T) {
 	if !strings.Contains(script, "\"$BCTL_BIN\" --addr \"unix://$SOCK\" debug workers") {
 		t.Fatalf("one-shot root build script should wait for daemon readiness via resolved buildctl; got:\n%s", script)
 	}
+	if !strings.Contains(script, `SOCK_DIR="/run/buildkit-$NAMESPACE"`) ||
+		!strings.Contains(script, `NAMESPACE='default'`) {
+		t.Fatalf("one-shot root BuildKit socket should match nerdctl's namespace-specific default; got:\n%s", script)
+	}
 	if !strings.Contains(script, "apk add --no-cache cni-plugins") {
 		t.Fatalf("one-shot root build script should install missing Alpine CNI plugins before build; got:\n%s", script)
 	}
@@ -928,6 +1289,57 @@ func TestBuildProjectImagesOneShotUsesAlpineCNIPackage(t *testing.T) {
 	}
 }
 
+func TestBuildProjectImagesOneShotCanTargetSingleService(t *testing.T) {
+	script := buildProjectImagesOneShotRootScriptForServices(
+		"/tmp/project",
+		"/tmp/project/compose.yaml",
+		Environment{PkgManager: PkgApk},
+		"cni-plugins",
+		[]string{"frontend"},
+	)
+	if !strings.Contains(script, "compose -f '/tmp/project/compose.yaml' build --progress=plain 'frontend'") {
+		t.Fatalf("single-service build script should target frontend only; got:\n%s", script)
+	}
+	if strings.Contains(script, "prune --all") {
+		t.Fatalf("single-image rebuild should not prune the global BuildKit cache; got:\n%s", script)
+	}
+}
+
+func TestComposeBuildServiceForImage(t *testing.T) {
+	composePath := filepath.Join(t.TempDir(), "compose.yaml")
+	compose := `services:
+  backend:
+    image: example/backend:local
+    build:
+      context: ./backend
+  worker:
+    image: example/backend:local
+    build:
+      context: ./backend
+  redis:
+    image: redis:7
+`
+	if err := os.WriteFile(composePath, []byte(compose), 0o600); err != nil {
+		t.Fatalf("write compose file: %v", err)
+	}
+
+	service, err := composeBuildServiceForImage(composePath, "example/backend:local")
+	if err != nil {
+		t.Fatalf("composeBuildServiceForImage() error = %v", err)
+	}
+	if service != "backend" {
+		t.Fatalf("composeBuildServiceForImage() = %q, want backend", service)
+	}
+
+	service, err = composeBuildServiceForImage(composePath, "redis:7")
+	if err != nil {
+		t.Fatalf("composeBuildServiceForImage() error for pull-only image = %v", err)
+	}
+	if service != "" {
+		t.Fatalf("composeBuildServiceForImage() for pull-only image = %q, want no build service", service)
+	}
+}
+
 func TestRootWSLSetupResetsUserRuntimeEnvironment(t *testing.T) {
 	envSetup := rootWSLSetupEnv()
 	if strings.Contains(envSetup, ";;") {
@@ -943,6 +1355,27 @@ func TestRootWSLSetupResetsUserRuntimeEnvironment(t *testing.T) {
 		if !strings.Contains(envSetup, want) {
 			t.Fatalf("root WSL env setup should contain %q, got:\n%s", want, envSetup)
 		}
+	}
+}
+
+func TestShellQuoteEscapesPOSIXSingleQuotes(t *testing.T) {
+	const input = "/tmp/project's compose.yaml"
+	const want = `'/tmp/project'"'"'s compose.yaml'`
+	if got := shellQuote(input); got != want {
+		t.Fatalf("shellQuote(%q) = %q, want %q", input, got, want)
+	}
+}
+
+func TestWithAppContextPropagatesParentCancellation(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, cancel := withAppContext(parent)
+	defer cancel()
+
+	cancelParent()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("derived context did not receive parent cancellation")
 	}
 }
 
@@ -967,6 +1400,18 @@ func TestDecodeWSLOutputDecodesUTF16LEWithoutBOM(t *testing.T) {
 	}
 }
 
+func TestDecodeWSLOutputHandlesBOMAndMixedEncodingTail(t *testing.T) {
+	raw := []byte{0xff, 0xfe, 'W', 0, 'S', 0, 'L', 0, '\n', 0, 'v', 0, '2', 0}
+	if got := DecodeWSLOutput(raw); got != "WSL\nv2" {
+		t.Fatalf("DecodeWSLOutput(UTF-16LE BOM) = %q", got)
+	}
+
+	raw = []byte{'w', 0, 's', 0, 'l', 0, ':', 0, ' ', 0, 'o', 0, 'k', 0, '\n', 'O', 'K'}
+	if got := DecodeWSLOutput(raw); got != "wsl: ok\nOK" {
+		t.Fatalf("DecodeWSLOutput(mixed encoding) = %q", got)
+	}
+}
+
 func TestDecodeWSLOutputDecodesCP866(t *testing.T) {
 	raw, err := charmap.CodePage866.NewEncoder().Bytes([]byte("проблема"))
 	if err != nil {
@@ -982,6 +1427,22 @@ func TestFilterWSLDiagnosticBytesRemovesUTF16LEWarning(t *testing.T) {
 	got := filterWSLDiagnosticBytes(raw)
 	if string(got) != "OK" {
 		t.Fatalf("filterWSLDiagnosticBytes() = %q", got)
+	}
+}
+
+func TestWSLNoiseFiltersShareLineProcessingAndKeepMatchingModes(t *testing.T) {
+	input := []byte("prefix wsl: warning\n" +
+		"time=\"2026-09-16T21:43:30+05:00\" level=warning msg=\"internal\"\n" +
+		"visible output")
+
+	if got := cleanWSLUserOutput(string(input)); got != "time=\"2026-09-16T21:43:30+05:00\" level=warning msg=\"internal\"\nvisible output" {
+		t.Fatalf("cleanWSLUserOutput() = %q", got)
+	}
+	if got := string(filterWSLDiagnosticBytes(input)); got != string(input) {
+		t.Fatalf("filterWSLDiagnosticBytes() = %q, want unprefixed line retained", got)
+	}
+	if got := CleanCleanupOutput(string(input)); got != "visible output" {
+		t.Fatalf("CleanCleanupOutput() = %q", got)
 	}
 }
 
@@ -1052,8 +1513,8 @@ func TestParseVolumeLinePreservesMountpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseVolumeLine() unexpected error: %v", err)
 	}
-	if volume.Mountpoint != "/var/lib/containerd/volumes/containerd_data" {
-		t.Fatalf("parseVolumeLine() mountpoint = %q", volume.Mountpoint)
+	if volume.Mountpoint != "/var/lib/containerd/volumes/containerd_data" || volume.Type != "local" || volume.IsBindMount {
+		t.Fatalf("parseVolumeLine() = %#v", volume)
 	}
 }
 
@@ -1064,6 +1525,105 @@ func TestParseVolumeLineUsesDirectoryFallback(t *testing.T) {
 	}
 	if volume.Mountpoint != "/var/lib/containerd/volumes/containerd_data" || volume.Driver != "local" {
 		t.Fatalf("parseVolumeLine() = %#v", volume)
+	}
+}
+
+func TestParseBindMountLinesListsUniqueBindSources(t *testing.T) {
+	output := "/redis|[{\"Type\":\"bind\",\"Source\":\"/project/data/redis\",\"Destination\":\"/data\"},{\"Type\":\"volume\",\"Source\":\"named-volume\",\"Destination\":\"/cache\"}]\n" +
+		"/worker|[{\"Type\":\"bind\",\"Source\":\"/project/data/redis\",\"Destination\":\"/data\"},{\"Type\":\"bind\",\"Source\":\"/project/backend/temp_uploads\",\"Destination\":\"/app/temp_uploads\"}]\n"
+
+	volumes := parseBindMountLines(output)
+	if len(volumes) != 2 {
+		t.Fatalf("parseBindMountLines() = %#v, want 2 unique bind sources", volumes)
+	}
+	if volumes[0].Name != "redis:/data" || volumes[0].Type != "bind" || !volumes[0].IsBindMount ||
+		volumes[0].Driver != "bind" || volumes[0].Mountpoint != "/project/data/redis" {
+		t.Errorf("first bind mount = %#v", volumes[0])
+	}
+	if volumes[1].Name != "worker:/app/temp_uploads" ||
+		volumes[1].Mountpoint != "/project/backend/temp_uploads" {
+		t.Errorf("second bind mount = %#v", volumes[1])
+	}
+}
+
+func TestVolumeListCommandCollectsNamedAndBindVolumesInOneWSLCall(t *testing.T) {
+	command := volumeListCommand()
+	for _, expected := range []string{
+		"set -e",
+		rootNerdctlCommand("volume ls --format '{{json .}}'"),
+		"ids=$(" + rootNerdctlCommand("ps -a --format '{{.ID}}'") + ")",
+		"for id in $ids; do",
+		rootNerdctlCommand(`inspect --format '{{.Name}}|{{json .Mounts}}' "$id"`),
+	} {
+		if !strings.Contains(command, expected) {
+			t.Errorf("volumeListCommand() is missing %q", expected)
+		}
+	}
+}
+
+func TestVolumeSizesScriptSkipsBindMountsAndPairsOutputAfterDu(t *testing.T) {
+	script := volumeSizesScript([]Volume{
+		{Name: "named-data", Mountpoint: "/var/lib/volumes/named-data"},
+		{Name: "project:/data", Mountpoint: "/mnt/c/project/data", Type: "bind", IsBindMount: true},
+	})
+	if strings.Contains(script, "/mnt/c/project/data") || strings.Contains(script, "project:/data") {
+		t.Fatalf("volumeSizesScript() includes bind mount: %s", script)
+	}
+	if !strings.Contains(script, `size=$(du -sh -- '/var/lib/volumes/named-data' 2>/dev/null | awk '{print $1}'); printf '%s\t%s\n' 'named-data' "$size"`) {
+		t.Fatalf("volumeSizesScript() should print each name and size together after du completes: %s", script)
+	}
+}
+
+func TestParseVolumeSizesOutputRejectsPathsAndUnknownVolumes(t *testing.T) {
+	expected := map[string]Volume{
+		"named-data": {Name: "named-data", Mountpoint: "/var/lib/volumes/named-data"},
+	}
+	output := "named-data\t64.1M\n" +
+		"named-data\tai-chatbot-worker:/app/static\n" +
+		"other-volume\t2K\n" +
+		"wsl: diagnostic\t16K\n"
+	got := parseVolumeSizesOutput(output, expected)
+	if len(got) != 1 || got["named-data"] != "64.1M" {
+		t.Fatalf("parseVolumeSizesOutput() = %#v, want only the valid named volume size", got)
+	}
+}
+
+func TestParseVolumeSizeOutputAcceptsHumanReadableSizesOnly(t *testing.T) {
+	for _, size := range []string{"0", "16.0K", "64.1M", "1.2GiB"} {
+		if got, ok := parseVolumeSizeOutput(size); !ok || got != size {
+			t.Errorf("parseVolumeSizeOutput(%q) = (%q, %t), want accepted", size, got, ok)
+		}
+	}
+	for _, value := range []string{"", "ai-chatbot-worker:/app/static", "64.1M /var/lib/volume"} {
+		if got, ok := parseVolumeSizeOutput(value); ok {
+			t.Errorf("parseVolumeSizeOutput(%q) = (%q, %t), want rejected", value, got, ok)
+		}
+	}
+}
+
+func TestGetVolumeSizesSkipsBindMounts(t *testing.T) {
+	got, err := CDGetVolumeSizes(context.Background(), []Volume{
+		{Name: "project:/data", Mountpoint: "/mnt/c/project/data", Type: "bind", IsBindMount: true},
+	})
+	if err != nil {
+		t.Fatalf("CDGetVolumeSizes() unexpected error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("CDGetVolumeSizes() returned sizes for bind mounts: %#v", got)
+	}
+}
+
+func TestGetVolumeSizesUsesRecentCache(t *testing.T) {
+	volume := Volume{Name: "volume-size-cache-test", Mountpoint: "/unused/cache-test"}
+	const want = "42M"
+	volumeSizeCache.SetWithKey(volumeSizeCacheKey(volume), want)
+
+	got, err := CDGetVolumeSizes(context.Background(), []Volume{volume})
+	if err != nil {
+		t.Fatalf("CDGetVolumeSizes() unexpected error: %v", err)
+	}
+	if got[volume.Name] != want {
+		t.Fatalf("CDGetVolumeSizes() size = %q, want cached size %q", got[volume.Name], want)
 	}
 }
 
@@ -1084,30 +1644,46 @@ func TestParseVolumeLinesSkipsWslNoise(t *testing.T) {
 }
 
 func TestIsProtectedVolumeNameGuardsProjectVolumes(t *testing.T) {
-	for _, name := range []string{"soul-dialogue-postgres-data", "soul-dialogue-redis-data", GetDBVolumeName()} {
+	setTestConfig(t, &AppConfig{
+		ActiveProjectPath: "C:\\projects\\demo-app",
+		Projects:          []ProjectInfo{{Path: "C:\\projects\\demo-app"}},
+		DBVolumeName:      "manual-volume",
+	})
+	for _, name := range []string{"demo-app-db-data", "demo-app_cache", "containerd_demo-app-db-data", "manual-volume"} {
 		if !IsProtectedVolumeName(name) {
 			t.Fatalf("IsProtectedVolumeName(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"app-cache", "ef52253603f82cdb3cc4f39e8ad0889797cd56077f7860b05f877e991114ab07"} {
+	for _, name := range []string{"soul-dialogue-postgres-data", "other-app-db-data", "app-cache", "ef52253603f82cdb3cc4f39e8ad0889797cd56077f7860b05f877e991114ab07"} {
 		if IsProtectedVolumeName(name) {
 			t.Fatalf("IsProtectedVolumeName(%q) = true, want false", name)
 		}
 	}
 }
 
+func TestBuildkitNamespaceHostAddrUsesConfiguredNamespace(t *testing.T) {
+	setTestConfig(t, &AppConfig{CdNamespace: "tenant"})
+	if got, want := BuildkitNamespaceHostAddr(), "unix:///run/buildkit-tenant/buildkitd.sock"; got != want {
+		t.Fatalf("BuildkitNamespaceHostAddr() = %q, want %q", got, want)
+	}
+}
+
 func TestVolumeNamesAreNormalizedBeforeProtectionAndRemoval(t *testing.T) {
-	volume, err := parseVolumeLine(`{"Name":"  soul-dialogue-postgres-data  ","Driver":"local","Mountpoint":" /var/lib/containerd/volumes/soul-dialogue-postgres-data "}`)
+	setTestConfig(t, &AppConfig{
+		ActiveProjectPath: "C:\\projects\\demo-app",
+		Projects:          []ProjectInfo{{Path: "C:\\projects\\demo-app"}},
+	})
+	volume, err := parseVolumeLine(`{"Name":"  demo-app-postgres-data  ","Driver":"local","Mountpoint":" /var/lib/containerd/volumes/demo-app-postgres-data "}`)
 	if err != nil {
 		t.Fatalf("parseVolumeLine() unexpected error: %v", err)
 	}
-	if volume.Name != "soul-dialogue-postgres-data" {
+	if volume.Name != "demo-app-postgres-data" {
 		t.Fatalf("parseVolumeLine() name = %q, want trimmed name", volume.Name)
 	}
-	if volume.Mountpoint != "/var/lib/containerd/volumes/soul-dialogue-postgres-data" {
+	if volume.Mountpoint != "/var/lib/containerd/volumes/demo-app-postgres-data" {
 		t.Fatalf("parseVolumeLine() mountpoint = %q, want trimmed mountpoint", volume.Mountpoint)
 	}
-	if !IsProtectedVolumeName("  soul-dialogue-postgres-data  ") {
+	if !IsProtectedVolumeName("  demo-app-postgres-data  ") {
 		t.Fatalf("IsProtectedVolumeName() should trim whitespace before matching protected volume names")
 	}
 }
@@ -1132,22 +1708,27 @@ func TestRootFallbackStartsStackWithRootComposeCommand(t *testing.T) {
 	wantParts := []string{
 		"unset XDG_RUNTIME_DIR CONTAINERD_ROOTLESS_ROOTLESSKIT_FLAGS",
 		"export XDG_RUNTIME_DIR=/run/user/0",
+		"chmod 0700 /run/user/0",
 		"export CONTAINERD_ADDRESS=unix:///run/containerd/containerd.sock",
 		"cd '/tmp/project'",
-		". backend/config/.env",
 		"nerdctl() { command nerdctl --address \"$CONTAINERD_ADDRESS\" --namespace \"$CONTAINERD_NAMESPACE\" \"$@\"; }",
-		"nerdctl compose -f \"$compose_file\" down --remove-orphans || true",
-		"nerdctl compose -f \"$compose_file\" up -d",
-		"for _svc in soul-dialogue-postgres soul-dialogue-redis soul-dialogue-backend soul-dialogue-worker soul-dialogue-frontend; do",
-		"nerdctl start \"$_svc\" 2>/dev/null || true",
-		"[ \"$postgres_state\" = running ] && [ \"$redis_state\" = running ] && { [ \"$postgres_health\" = healthy ] || [ -z \"$postgres_health\" ] || [ \"$postgres_health\" = starting ]; } && { [ \"$redis_health\" = healthy ] || [ -z \"$redis_health\" ] || [ \"$redis_health\" = starting ]; }",
-		"backend_state=$(nerdctl inspect --format '{{.State.Status}}' \"$backend_id\" 2>/dev/null || true)",
-		"[ \"$backend_state\" = running ] && [ \"$worker_state\" = running ] && { [ \"$backend_health\" = healthy ] || [ -z \"$backend_health\" ] || [ \"$backend_health\" = starting ]; }",
+		"if [ ! -f \"$compose_file\" ]; then echo \"Compose-файл не найден: $compose_file\"",
+		"exec 9>/run/lock/containerd-ui-compose-default-project.lock",
+		"flock -xn 9",
+		"nerdctl compose --project-directory '/tmp/project' -f \"$compose_file\" up -d --no-build --remove-orphans",
 		"nerdctl ps --format '{{.Names}}\\t{{.Status}}'",
 	}
 	for _, want := range wantParts {
 		if !strings.Contains(script, want) {
 			t.Fatalf("root fallback stack command should contain %q, got:\n%s", want, script)
+		}
+	}
+	if strings.Index(script, "flock -xn 9") > strings.Index(script, "nerdctl compose --project-directory") {
+		t.Fatalf("stack lock should be acquired before compose up:\n%s", script)
+	}
+	for _, unwanted := range []string{"soul-dialogue", "backend/config/.env", " compose -f \"$compose_file\" down"} {
+		if strings.Contains(script, unwanted) {
+			t.Fatalf("generic stack command unexpectedly contains project-specific behavior %q:\n%s", unwanted, script)
 		}
 	}
 }
@@ -1159,6 +1740,7 @@ func TestNormalizeScriptsPathAvoidsDuplicateSegments(t *testing.T) {
 		given string
 		want  string
 	}{
+		{name: "empty uses project root", given: "", want: filepath.ToSlash(projectPath)},
 		{name: "relative", given: "scripts/containerd", want: filepath.ToSlash(filepath.Join(projectPath, "scripts", "containerd"))},
 		{name: "already absolute", given: filepath.ToSlash(filepath.Join("C:", "work", "containerd-ui", "scripts", "containerd")), want: filepath.ToSlash(filepath.Join("C:", "work", "containerd-ui", "scripts", "containerd"))},
 		{name: "duplicate prefix", given: filepath.ToSlash(filepath.Join(projectPath, "scripts", "containerd")), want: filepath.ToSlash(filepath.Join(projectPath, "scripts", "containerd"))},
@@ -1195,6 +1777,24 @@ func TestFindProjectComposeFileResolvesParentFolder(t *testing.T) {
 	}
 }
 
+func TestFindProjectComposeFileResolvesWSLPathOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("WSL path conversion is only required on Windows")
+	}
+
+	projectPath := t.TempDir()
+	composePath := filepath.Join(projectPath, "compose.yaml")
+	if err := os.WriteFile(composePath, []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatalf("write compose.yaml: %v", err)
+	}
+
+	wslProjectPath := ToWSLPath(projectPath)
+	want := ToWSLPath(composePath)
+	if got := findProjectComposeFile(wslProjectPath); got != want {
+		t.Fatalf("findProjectComposeFile(%q) = %q, want %q", wslProjectPath, got, want)
+	}
+}
+
 func TestRootNerdctlCommandUsesSystemContainerd(t *testing.T) {
 	command := rootNerdctlCommand("volume ls --format '{{json .}}'")
 	for _, want := range []string{
@@ -1204,6 +1804,30 @@ func TestRootNerdctlCommandUsesSystemContainerd(t *testing.T) {
 	} {
 		if !strings.Contains(command, want) {
 			t.Fatalf("root nerdctl command should contain %q, got: %s", want, command)
+		}
+	}
+}
+
+func TestRemoveContainerScriptCleansOnlyStaleNameEntries(t *testing.T) {
+	script := removeContainerScript("container-id", "default")
+	for _, want := range []string{
+		"nerdctl inspect --format '{{.Id}}' \"$target\"",
+		"nerdctl rm -f -v \"$target\"",
+		"nerdctl ps -a --no-trunc --format '{{.ID}}'",
+		"for entry in /var/lib/nerdctl/*/names/\"$namespace\"/*",
+		"if [ \"$entry_id\" = \"$full_id\" ]; then",
+		"rm -- \"$entry\"",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("container removal script should contain %q:\n%s", want, script)
+		}
+	}
+	if strings.Index(script, "nerdctl ps -a --no-trunc") > strings.Index(script, "rm -- \"$entry\"") {
+		t.Fatalf("container absence must be verified before removing name entries:\n%s", script)
+	}
+	for _, unwanted := range []string{"rm -rf", "names/*"} {
+		if strings.Contains(script, unwanted) {
+			t.Fatalf("container removal script must not broadly delete metadata (%q):\n%s", unwanted, script)
 		}
 	}
 }
@@ -1227,26 +1851,50 @@ func TestVolumeRemoveCommandUsesRootNerdctlAndPreservesNames(t *testing.T) {
 }
 
 func TestVolumeRemovalTargetsIncludeActualMountpoint(t *testing.T) {
-	targets := volumeRemovalTargets("containerd_soul-dialogue-postgres-data", "/var/lib/containerd/volumes/containerd_soul-dialogue-postgres-data")
-	if !containsString(targets, "/var/lib/containerd/volumes/containerd_soul-dialogue-postgres-data") {
+	targets := volumeRemovalTargets("/custom/data-root/volumes/containerd_data/_data")
+	if !containsString(targets, "/custom/data-root/volumes/containerd_data/_data") {
 		t.Fatalf("expected real containerd mountpoint in deletion targets: %#v", targets)
 	}
-	if !containsString(targets, "/var/lib/nerdctl/default/volumes/containerd_soul-dialogue-postgres-data") {
-		t.Fatalf("expected nerdctl fallback path in deletion targets: %#v", targets)
+	if !containsString(targets, "/custom/data-root/volumes/containerd_data") {
+		t.Fatalf("expected volume directory derived from the reported mountpoint: %#v", targets)
+	}
+	for _, path := range targets {
+		if strings.Contains(path, "/var/lib/nerdctl/") || strings.Contains(path, "/var/lib/containerd/") {
+			t.Fatalf("volume cleanup guessed a hardcoded data root: %#v", targets)
+		}
 	}
 }
 
 func TestUnusedNetworkCleanupProtectsProjectNetworks(t *testing.T) {
+	setTestConfig(t, &AppConfig{
+		ActiveProjectPath: "C:\\projects\\demo-app",
+		Projects:          []ProjectInfo{{Path: "C:\\projects\\demo-app"}},
+	})
 	script := unusedNetworkCleanupScript()
 	for _, want := range []string{
-		"soul-dialogue|soul-dialogue-*",
-		"containerd_soul-dialogue|containerd_soul-dialogue-*",
+		"demo-app|demo-app-*|demo-app_*",
+		"containerd_demo-app|containerd_demo-app-*|containerd_demo-app_*",
+		"demo-app_default",
 		"Пропущена защищённая сеть: $net",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("network cleanup script should contain %q", want)
 		}
 	}
+
+}
+
+func setTestConfig(t *testing.T, config *AppConfig) {
+	t.Helper()
+	configCache.Lock()
+	previous := configCache.config
+	configCache.config = config
+	configCache.Unlock()
+	t.Cleanup(func() {
+		configCache.Lock()
+		configCache.config = previous
+		configCache.Unlock()
+	})
 }
 
 func TestInvalidateWSLCacheClearsVolumeListingEntries(t *testing.T) {

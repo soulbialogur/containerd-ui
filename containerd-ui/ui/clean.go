@@ -5,12 +5,14 @@ import (
 	"containerd-ui/wsl"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -20,7 +22,7 @@ func containsAnySubstring(value string, substrings []string) bool {
 	})
 }
 
-func BuildCleanTab() fyne.CanvasObject {
+func BuildCleanTab(win fyne.Window) fyne.CanvasObject {
 	lblResult := widget.NewLabel("")
 	lblResult.TextStyle = fyne.TextStyle{Bold: false}
 	lblResult.Wrapping = fyne.TextWrapWord
@@ -277,6 +279,45 @@ func BuildCleanTab() fyne.CanvasObject {
 		}()
 	}
 
+	btnVHDX := widget.NewButton(i18n.T("clean.vhdx"), nil)
+	btnVHDX.OnTapped = func() {
+		warning := widget.NewLabel(i18n.T("clean.vhdx_warning"))
+		warning.Wrapping = fyne.TextWrapWord
+		warningArea := container.NewGridWrap(fyne.NewSize(500, 100), warning)
+		confirmDialog := dialog.NewCustomConfirm(
+			i18n.T("clean.vhdx_title"),
+			i18n.T("clean.vhdx_confirm"),
+			i18n.T("dialogs.cancel"),
+			warningArea,
+			func(ok bool) {
+				if !ok {
+					return
+				}
+				safeUI(func() {
+					setResult(i18n.T("clean.cleaning_vhdx"), false)
+					btnVHDX.Disable()
+				})
+				go func() {
+					err := wsl.StartVHDXCompactionWorker(wsl.GetWslDistro(), string(i18n.GetCurrentLocale()), os.Getpid())
+					if err != nil {
+						safeUI(func() {
+							setResult(i18n.T("clean.vhdx_error", err.Error()), true)
+							btnVHDX.Enable()
+							btnVHDX.Refresh()
+						})
+						return
+					}
+					safeUI(func() {
+						win.Close()
+					})
+				}()
+			},
+			win,
+		)
+		confirmDialog.Resize(fyne.NewSize(560, 250))
+		confirmDialog.Show()
+	}
+
 	btnFull := widget.NewButton(i18n.T("clean.full"), nil)
 	btnFull.OnTapped = func() {
 		safeUI(func() {
@@ -338,12 +379,19 @@ func BuildCleanTab() fyne.CanvasObject {
 
 	infoLabel := widget.NewLabel(i18n.T("clean.info"))
 
+	registerPassiveTabNamed(i18n.T("tabs.clean"), nil, func() {
+		if resultTimer != nil {
+			resultTimer.Stop()
+			resultTimer = nil
+		}
+	})
 	return withResponsiveScroll(container.NewVBox(
 		widget.NewLabelWithStyle(i18n.T("clean.title"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		infoLabel,
 		container.NewVBox(
 			container.NewHBox(btnCache, btnBuildkit),
 			container.NewHBox(btnVolumes, btnImages),
+			container.NewHBox(btnNetworks, btnVHDX),
 			container.NewBorder(nil, nil, nil, nil, btnFull),
 		),
 		widget.NewSeparator(),
