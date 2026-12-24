@@ -1025,6 +1025,10 @@ func TestRenderedDeploymentComposeTrimsNetworkName(t *testing.T) {
 }
 
 func TestRenderedDeploymentComposeUsesSpacesForYAMLIndentation(t *testing.T) {
+	setTestConfig(t, &AppConfig{
+		DeployNetwork: "ai-chatbot_default",
+	})
+
 	traefik, err := renderTraefikCompose("admin@example.com")
 	if err != nil {
 		t.Fatalf("renderTraefikCompose() unexpected error: %v", err)
