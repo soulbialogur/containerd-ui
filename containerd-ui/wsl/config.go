@@ -587,6 +587,22 @@ func ToWSLPath(path string) string {
 	return filepath.ToSlash(path)
 }
 
+func preserveCachedDeployNetwork(config *AppConfig) *AppConfig {
+	if config == nil {
+		return nil
+	}
+	configCache.RLock()
+	cachedNetwork := ""
+	if configCache.config != nil {
+		cachedNetwork = strings.TrimSpace(configCache.config.DeployNetwork)
+	}
+	configCache.RUnlock()
+	if cachedNetwork != "" {
+		config.DeployNetwork = cachedNetwork
+	}
+	return config
+}
+
 // GetProjectPath возвращает путь к активному проекту с fallback-логикой.
 func GetProjectPath() string {
 	var config *AppConfig
@@ -608,6 +624,7 @@ func GetProjectPath() string {
 		// Активный проект не найден — сбрасываем и перезагружаем
 		configCache.RUnlock()
 		config, err := LoadConfig()
+		config = preserveCachedDeployNetwork(config)
 		if err == nil {
 			config.ActiveProjectPath = ""
 			SaveConfig(config)
@@ -620,6 +637,7 @@ func GetProjectPath() string {
 	}
 
 	config, err := LoadConfig()
+	config = preserveCachedDeployNetwork(config)
 	if err != nil {
 		config = nil
 	}
@@ -642,6 +660,7 @@ func GetProjectPath() string {
 	if detected != "" {
 		if config == nil {
 			config, _ = LoadConfig()
+			config = preserveCachedDeployNetwork(config)
 		}
 		config.ProjectPath = detected
 		SaveConfig(config)
