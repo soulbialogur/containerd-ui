@@ -72,4 +72,4 @@ Application settings are stored in `config.json` next to the executable. Setting
 
 ## Architecture
 
-The application separates the Fyne user interface (`ui/`), WSL/containerd integration (`wsl/`), and Russian/English translations (`i18n/`). The containerd gRPC API is preferred for management operations; WSL and nerdctl provide fallback access. Caching, cache invalidation, tab lifecycle, BuildKit, and operation progress are covered in [Core Concepts](docs/concepts.md).
+The application separates the Fyne user interface (`ui/`), WSL/containerd integration (`wsl/`), and Russian/English translations (`i18n/`). The containerd gRPC API is preferred for management operations; WSL and nerdctl provide fallback access. Caching, cache invalidation, tab lifecycle, BuildKit, and operation progress are covered in [Core Concepts](docs/concepts.md)
