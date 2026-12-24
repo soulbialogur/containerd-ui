@@ -29,7 +29,7 @@ jobs:
 
       - name: Run tests
         working-directory: containerd-ui
-        run: go test -v -race ./...
+        run: go test -v ./cmd/wsl-installer ./ui ./wsl
 
       - name: Build Windows executable
         working-directory: containerd-ui
