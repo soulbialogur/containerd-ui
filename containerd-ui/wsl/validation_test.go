@@ -1001,6 +1001,29 @@ func TestStatsCacheUsesCachedMetricsPointer(t *testing.T) {
 	}
 }
 
+func TestRenderedDeploymentComposeTrimsNetworkName(t *testing.T) {
+	setTestConfig(t, &AppConfig{
+		DeployNetwork: "  ai-chatbot_default  ",
+	})
+
+	traefik, err := renderTraefikCompose("admin@example.com")
+	if err != nil {
+		t.Fatalf("renderTraefikCompose() unexpected error: %v", err)
+	}
+	cloudflare, err := renderCloudflareCompose()
+	if err != nil {
+		t.Fatalf("renderCloudflareCompose() unexpected error: %v", err)
+	}
+	if strings.Contains(traefik, "  ai-chatbot_default  ") ||
+		!strings.Contains(traefik, "ai-chatbot_default") {
+		t.Fatalf("Traefik Compose should use a trimmed network name: %s", traefik)
+	}
+	if strings.Contains(cloudflare, "  ai-chatbot_default  ") ||
+		!strings.Contains(cloudflare, "ai-chatbot_default") {
+		t.Fatalf("Cloudflare Compose should use a trimmed network name: %s", cloudflare)
+	}
+}
+
 func TestRenderedDeploymentComposeUsesSpacesForYAMLIndentation(t *testing.T) {
 	traefik, err := renderTraefikCompose("admin@example.com")
 	if err != nil {
@@ -1255,8 +1278,11 @@ func TestBuildProjectImagesOneShotUsesRootShell(t *testing.T) {
 	if !strings.Contains(script, "--root /var/lib/buildkit") {
 		t.Fatalf("one-shot root build script should use root buildkit root directory; got:\n%s", script)
 	}
-	if !strings.Contains(script, "--oci-worker=true") || !strings.Contains(script, "--containerd-worker=false") {
-		t.Fatalf("one-shot root build script should disable the rootless-sensitive containerd worker; got:\n%s", script)
+	if !strings.Contains(script, "--oci-worker=false") || !strings.Contains(script, "--containerd-worker=true") {
+		t.Fatalf("one-shot root build script should use the containerd worker; got:\n%s", script)
+	}
+	if !strings.Contains(script, "--oci-worker-snapshotter=overlayfs") {
+		t.Fatalf("one-shot root build script should use the containerd overlayfs snapshotter; got:\n%s", script)
 	}
 	if !strings.Contains(script, "--config /dev/null") || !strings.Contains(script, "--containerd-worker-addr /run/containerd/containerd.sock") {
 		t.Fatalf("one-shot root build script should use explicit BuildKit configuration; got:\n%s", script)

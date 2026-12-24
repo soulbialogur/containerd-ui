@@ -537,8 +537,19 @@ func CheckDeploymentPrerequisites(ctx context.Context) error {
 	return nil
 }
 
+func getDeploymentNetworkOrError() (string, error) {
+	networkName := strings.TrimSpace(GetDeployNetwork())
+	if networkName == "" {
+		return "", fmt.Errorf("сеть развертывания не настроена")
+	}
+	return networkName, nil
+}
+
 func ensureDeploymentNetwork(ctx context.Context) error {
-	networkName := GetDeployNetwork()
+	networkName, err := getDeploymentNetworkOrError()
+	if err != nil {
+		return err
+	}
 	command := fmt.Sprintf(
 		"nerdctl network inspect %s >/dev/null 2>&1 || nerdctl network create --driver bridge %s",
 		shellQuote(networkName),
@@ -551,7 +562,10 @@ func ensureDeploymentNetwork(ctx context.Context) error {
 }
 
 func validateProjectComposeNetworkFromText(text string, serviceNames ...string) error {
-	networkName := GetDeployNetwork()
+	networkName, err := getDeploymentNetworkOrError()
+	if err != nil {
+		return err
+	}
 	var compose struct {
 		Services map[string]struct {
 			Networks yaml.Node `yaml:"networks"`
@@ -810,6 +824,10 @@ func renderTraefikCompose(acmeEmail string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	network, err := getDeploymentNetworkOrError()
+	if err != nil {
+		return "", err
+	}
 
 	var rendered bytes.Buffer
 	if err := composeTemplate.Execute(&rendered, struct {
@@ -818,7 +836,7 @@ func renderTraefikCompose(acmeEmail string) (string, error) {
 		ProjectName string
 	}{
 		ACMEEmail:   acmeEmail,
-		Network:     GetDeployNetwork(),
+		Network:     network,
 		ProjectName: composeProjectName(GetProjectPath()),
 	}); err != nil {
 		return "", err
@@ -945,13 +963,17 @@ func renderCloudflareCompose() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	network, err := getDeploymentNetworkOrError()
+	if err != nil {
+		return "", err
+	}
 
 	var rendered bytes.Buffer
 	if err := composeTemplate.Execute(&rendered, struct {
 		Network     string
 		ProjectName string
 	}{
-		Network:     GetDeployNetwork(),
+		Network:     network,
 		ProjectName: composeProjectName(GetProjectPath()),
 	}); err != nil {
 		return "", err
