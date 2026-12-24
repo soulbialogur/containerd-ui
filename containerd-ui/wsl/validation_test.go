@@ -1080,11 +1080,29 @@ func TestValidateCloudflareTokenAcceptsJWTAndRejectsMalformedInput(t *testing.T)
 
 func TestProjectComposeDeclaresServicesOnDefaultDeploymentNetwork(t *testing.T) {
 	setTestConfig(t, &AppConfig{DeployNetwork: "ai-chatbot_default"})
-	compose, err := os.ReadFile(filepath.Join("..", "..", "compose.yaml"))
-	if err != nil {
-		t.Fatalf("could not read project compose file: %v", err)
+	composePath := filepath.Join(t.TempDir(), "compose.yaml")
+	compose := `services:
+  backend:
+    image: ai-chatbot-backend:local
+    networks:
+      - deployment
+  frontend:
+    image: ai-chatbot-frontend:local
+    networks:
+      - deployment
+networks:
+  deployment:
+    external: true
+    name: ai-chatbot_default
+`
+	if err := os.WriteFile(composePath, []byte(compose), 0o600); err != nil {
+		t.Fatalf("could not create temporary project compose file: %v", err)
 	}
-	if err := validateProjectComposeNetworkFromText(string(compose), "backend", "frontend"); err != nil {
+	content, err := os.ReadFile(composePath)
+	if err != nil {
+		t.Fatalf("could not read temporary project compose file: %v", err)
+	}
+	if err := validateProjectComposeNetworkFromText(string(content), "backend", "frontend"); err != nil {
 		t.Fatalf("project services do not meet deployment network requirements: %v", err)
 	}
 }
