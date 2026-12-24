@@ -563,7 +563,10 @@ rm -f /run/buildkit/buildkitd.sock
 setsid nohup buildkitd \
 	--addr unix:///run/buildkit/buildkitd.sock \
 	--root /var/lib/buildkit \
-	--oci-worker-net=host \
+	--oci-worker=false \
+	--containerd-worker=true \
+	--containerd-worker-addr /run/containerd/containerd.sock \
+	--oci-worker-snapshotter=overlayfs \
 	</dev/null >/tmp/buildkitd.log 2>&1 &
 BK_PID=$!
  
@@ -1767,13 +1770,16 @@ fi
     --addr "unix://$SOCK" \
 	--config /dev/null \
     --root /var/lib/buildkit \
-	--oci-worker=true \
-	--containerd-worker=false \
+	--oci-worker=false \
+	--containerd-worker=true \
 	--containerd-worker-addr /run/containerd/containerd.sock \
-    --oci-worker-net=host \
+    --oci-worker-snapshotter=overlayfs \
     >/tmp/buildkitd-root.log 2>&1 &
 BK_PID=$!
-cleanup() { kill "$BK_PID" 2>/dev/null; wait "$BK_PID" 2>/dev/null || true; }
+cleanup() {
+    kill "$BK_PID" 2>/dev/null
+    wait "$BK_PID" 2>/dev/null || true
+}
 trap cleanup EXIT INT TERM
 for _ in $(seq 1 120); do
     [ -S "$SOCK" ] && break
